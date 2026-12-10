@@ -1,7 +1,7 @@
 {
   "name": "vasak-connect-mobile",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.5.2",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -16,12 +16,14 @@
   "vasak": {
     "bibliotecasAtrasadas": {
       "pinia": "La 4 es un salto mayor de una biblioteca que usa el taller entero: el resto de las aplicaciones está en pinia 3, y la plantilla en la 4 haría nacer cada aplicación nueva con un vocabulario distinto del de las demás. Va en su propio PR, coordinado con el resto. config-manager 2.9 acepta las dos, así que ya no frena a nadie.",
-      "typescript": "La 7 es el compilador nativo y no expone la API de JavaScript que lee vue-tsc 3: `vue-tsc --noEmit` se cae con ERR_PACKAGE_PATH_NOT_EXPORTED antes de mirar un archivo. El rango ^5.9.3 no alcanza la 7. Se sube cuando vue-tsc publique soporte para TypeScript 7."
+      "typescript": "La 7 es el compilador nativo y no expone la API de JavaScript que lee vue-tsc 3: `vue-tsc --noEmit` se cae con ERR_PACKAGE_PATH_NOT_EXPORTED antes de mirar un archivo. El rango ^5.9.3 no alcanza la 7. Se sube cuando vue-tsc publique soporte para TypeScript 7.",
+      "@tauri-apps/api": "Va en ~2.12 porque el crate `tauri` no pasa de 2.12.x (los plugins y tauri-build fijan tauri-utils ~2.10), y la prueba tauri-version-alignment y `tauri build` exigen el mismo major.minor entre el crate y el paquete de npm. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13.",
+      "@tauri-apps/cli": "Va junto con @tauri-apps/api y el crate tauri: la 2.13 del CLI corta `tauri build` con tauri 2.12 (found version mismatched tauri packages). Misma condición de salida."
     }
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
     "@tauri-apps/plugin-shell": "^2.6.0",
     "@vasakgroup/plugin-config-manager": "^2.13.1",
@@ -34,7 +36,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
     "@happy-dom/global-registrator": "^20.14.6",
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "~2.12.6",
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^6.1.1",
@@ -44,5 +46,8 @@
     "typescript": "^5.9.3",
     "vite": "^8.4.2",
     "vue-tsc": "^3.4.1"
+  },
+  "overrides": {
+    "@tauri-apps/api": "~2.12.5"
   }
 }

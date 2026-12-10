@@ -4856,7 +4856,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-connect-mobile"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "hex",
  "mdns-sd",
