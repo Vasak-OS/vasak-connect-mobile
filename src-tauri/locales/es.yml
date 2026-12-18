@@ -39,3 +39,8 @@ inicio:
     rejected_peer: El escritorio rechazó el vínculo.
     aborted: El vínculo se interrumpió por seguridad. Probá de nuevo.
     error: No se pudo completar el vínculo.
+  ajustes:
+    titulo: Ajustes
+    portapapeles:
+      label: Sincronizar el portapapeles
+      descripcion: Copiá en el teléfono y pegá en el escritorio, y al revés.

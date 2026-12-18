@@ -16,7 +16,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { EmptyState, StatusDot } from '@vasakgroup/vue-libvasak';
+import { EmptyState, StatusDot, SwitchRow } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
 /** Lo que anuncia un escritorio, igual que `PeerInfo` del contrato (`wire`). */
@@ -53,6 +53,25 @@ const pairing = ref<{ deviceId: string; name: string; sas: string | null } | nul
 const result = ref<PairingResult | null>(null);
 
 const pairedIds = computed(() => new Set(paired.value.map((p) => p.device_id)));
+
+/**
+ * El interruptor de la sincronización del portapapeles (preferencia persistida
+ * del lado de Rust). Arranca encendido y se lee al montar; cambiarlo lo persiste y
+ * toma efecto en vivo sobre una sesión abierta.
+ */
+const clipboardSync = ref(true);
+
+/** Cambia el interruptor del portapapeles de forma optimista, revirtiendo si falla. */
+async function setClipboardSync(enabled: boolean): Promise<void> {
+	const previo = clipboardSync.value;
+	clipboardSync.value = enabled;
+	try {
+		await invoke('set_clipboard_sync_enabled', { enabled });
+	} catch (error) {
+		clipboardSync.value = previo;
+		console.error('No se pudo cambiar la sincronización del portapapeles', error);
+	}
+}
 
 let disposed = false;
 const unlistens: UnlistenFn[] = [];
@@ -173,6 +192,13 @@ onMounted(async () => {
 		peers.value = (await invoke<Peer[]>('discovered_peers')) ?? [];
 		await refreshPaired();
 		syncDiscoveredPaired();
+		// El estado del interruptor va en su propio try: si falla, no debe saltarse
+		// el descubrimiento ni ensuciar su error. Queda en su default (encendido).
+		try {
+			clipboardSync.value = (await invoke<boolean>('clipboard_sync_enabled')) ?? true;
+		} catch (error) {
+			console.error('No se pudo leer el estado de la sincronización del portapapeles', error);
+		}
 	} catch (error) {
 		console.error('No se pudo iniciar el descubrimiento', error);
 		// Si el arranque falló a mitad, soltar los oyentes que sí se registraron:
@@ -261,6 +287,22 @@ onUnmounted(() => {
           </button>
         </li>
       </ul>
+    </section>
+
+    <!-- Ajustes: aparecen cuando hay al menos un escritorio vinculado con el que sincronizar. -->
+    <section
+      v-if="paired.length > 0"
+      class="flex w-full max-w-sm flex-col gap-3">
+      <h2 class="px-1 text-sm font-medium text-tx-muted">
+        {{ t('inicio.ajustes.titulo') }}
+      </h2>
+      <div class="rounded-corner-m bg-ui-surface/70 px-4 shadow-surface-s">
+        <SwitchRow
+          :model-value="clipboardSync"
+          :label="t('inicio.ajustes.portapapeles.label')"
+          :description="t('inicio.ajustes.portapapeles.descripcion')"
+          @update:model-value="setClipboardSync" />
+      </div>
     </section>
 
     <!-- Diálogo del SAS: mientras hay un pareo en curso. -->
