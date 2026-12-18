@@ -13,6 +13,7 @@
 //! (`run_loop`) están separados para que quien llama avise «conectado» recién
 //! cuando la sesión quedó de verdad establecida, no antes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -47,13 +48,27 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// KDE Connect: se nota inmediato sin consultar el portapapeles a cada rato.
 const CLIPBOARD_POLL: Duration = Duration::from_secs(2);
 
+/// Lo que hay en el portapapeles en un momento dado: el texto y si el sistema lo
+/// marcó como **sensible**. En Android, `ClipDescription` puede traer
+/// `EXTRA_IS_SENSITIVE` (contraseñas, códigos de un solo uso, datos de tarjeta):
+/// el bucle no empuja al escritorio un ítem marcado así. La marca es la del
+/// sistema, no una heurística de «parece una contraseña».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipItem {
+    pub text: String,
+    pub sensitive: bool,
+}
+
 /// El portapapeles del aparato, detrás de un trait para que el bucle sea probable
 /// sin Tauri: los tests pasan un doble en memoria y `commands.rs` pasa un impl real
 /// que envuelve el plugin con el `AppHandle`. `read` devuelve `None` si está vacío
 /// o no se pudo leer; `write` es de mejor esfuerzo (un fallo al escribir no cae la
 /// sesión).
 pub trait Clipboard {
-    fn read(&self) -> Option<String>;
+    /// Lee el portapapeles. `None` si está vacío o no se pudo leer. El
+    /// [`ClipItem`] informa además si el contenido es sensible, para que el bucle
+    /// no lo empuje al escritorio.
+    fn read(&self) -> Option<ClipItem>;
     /// Devuelve si el texto quedó de verdad en el portapapeles (`false` si la
     /// escritura falló), para no marcar como sincronizado algo que no se escribió:
     /// si no, el próximo sondeo rebotaría el valor viejo.
@@ -139,10 +154,20 @@ pub async fn handshake(
 /// sincronizado en cualquier dirección y es el anti-eco: no se reenvía lo recién
 /// recibido ni lo que no cambió. Arranca con lo que ya hay copiado, para no empujar
 /// el portapapeles entero al conectar.
+///
+/// `clipboard_enabled` es el interruptor del usuario, persistido y compartido con
+/// el comando que lo cambia. Apagado, el bucle **no** sincroniza en ninguna
+/// dirección (ni sondea/empuja el propio ni escribe el entrante), pero sí mantiene
+/// vivo el keepalive: la sesión sigue en pie y el portapapeles vuelve a
+/// sincronizarse al reencenderlo, sin reconectar —y sin filtrar lo que se copió
+/// mientras estuvo apagado: al reencender sólo se sincroniza lo que se copie de ahí
+/// en más. Un ítem marcado **sensible** por el sistema no se empuja al escritorio
+/// aunque el interruptor esté encendido.
 pub async fn run_loop(
     incoming: &mut mpsc::Receiver<Result<Message, SessionError>>,
     outgoing: &mpsc::Sender<Message>,
     clipboard: &impl Clipboard,
+    clipboard_enabled: &AtomicBool,
 ) -> Result<(), SyncError> {
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -153,8 +178,15 @@ pub async fn run_loop(
 
     let mut clipboard_poll = tokio::time::interval(CLIPBOARD_POLL);
     clipboard_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    clipboard_poll.tick().await; // el inmediato se consume, igual que el keepalive
-    let mut last_synced: Option<String> = clipboard.read();
+    // El tick inmediato se consume, igual que el keepalive.
+    clipboard_poll.tick().await;
+    // Se siembra el anti-eco con lo que ya hay copiado para no empujarlo al conectar;
+    // la marca de sensible no importa acá (un ítem sensible tampoco se empujaría).
+    let mut last_synced: Option<String> = clipboard.read().map(|c| c.text);
+    // El estado del interruptor en el sondeo anterior, para detectar el flanco
+    // apagado→encendido y retomar el anti-eco sin filtrar lo copiado mientras estuvo
+    // apagado (ver el brazo del sondeo).
+    let mut was_enabled = clipboard_enabled.load(Ordering::Relaxed);
 
     loop {
         tokio::select! {
@@ -165,15 +197,20 @@ pub async fn run_loop(
                     Some(Ok(Message::Pong)) => missed_pongs = 0,
                     Some(Ok(Message::Ping)) => send(outgoing, Message::Pong).await?,
                     Some(Ok(Message::Clipboard { text })) => {
-                        // Sólo de un par pareado (acá siempre lo es: el handshake ya
-                        // fijó la huella) y no vacío. Se escribe y se marca como
-                        // sincronizado para que el próximo sondeo no lo rebote.
-                        if let Some(text) = accept_incoming_clipboard(true, text) {
-                            // Sólo se marca como sincronizado si la escritura pegó:
-                            // si falla, el valor viejo sigue en el portapapeles y no
-                            // hay que rebotarlo en el próximo sondeo.
-                            if clipboard.write(&text) {
-                                last_synced = Some(text);
+                        // Con el interruptor apagado no se escribe lo que llega del
+                        // escritorio: la sincronización está desactivada en las dos
+                        // direcciones.
+                        if clipboard_enabled.load(Ordering::Relaxed) {
+                            // Sólo de un par pareado (acá siempre lo es: el handshake ya
+                            // fijó la huella) y no vacío. Se escribe y se marca como
+                            // sincronizado para que el próximo sondeo no lo rebote.
+                            if let Some(text) = accept_incoming_clipboard(true, text) {
+                                // Sólo se marca como sincronizado si la escritura pegó:
+                                // si falla, el valor viejo sigue en el portapapeles y no
+                                // hay que rebotarlo en el próximo sondeo.
+                                if clipboard.write(&text) {
+                                    last_synced = Some(text);
+                                }
                             }
                         }
                     }
@@ -190,22 +227,41 @@ pub async fn run_loop(
                 missed_pongs += 1;
             }
             _ = clipboard_poll.tick() => {
-                // Si el portapapeles propio cambió respecto de lo último
-                // sincronizado y no está vacío, se empuja al escritorio.
-                if let Some(text) = clipboard.read() {
-                    if !text.is_empty() && last_synced.as_deref() != Some(text.as_str()) {
-                        let message = Message::Clipboard { text: text.clone() };
-                        // Un marco sobre MAX_FRAME lo rechaza el lector del escritorio
-                        // y con eso cierra la sesión: un texto enorme (el JSON escapa,
-                        // así que `text.len()` no alcanza) se descarta en vez de cortar
-                        // el sync. Se marca sincronizado igual para no reintentarlo a
-                        // cada sondeo.
-                        if encode(&message).len() <= MAX_FRAME {
-                            send(outgoing, message).await?;
+                let enabled = clipboard_enabled.load(Ordering::Relaxed);
+                if enabled && !was_enabled {
+                    // Flanco apagado→encendido. Se retoma el anti-eco desde lo que haya
+                    // copiado AHORA, sin empujarlo: lo que la persona copió mientras el
+                    // interruptor estuvo apagado no sale al escritorio (apagar quiere
+                    // decir «que no salga nada de lo que copie ahora»). De acá en más se
+                    // sincroniza lo que se copie. Es la misma siembra que al conectar.
+                    last_synced = clipboard.read().map(|c| c.text);
+                } else if enabled {
+                    // Con el interruptor encendido: si el portapapeles propio cambió
+                    // respecto de lo último sincronizado y no está vacío, se empuja al
+                    // escritorio. Un ítem marcado sensible por el sistema
+                    // (`EXTRA_IS_SENSITIVE`) no se empuja: no se toca `last_synced`, para
+                    // no confundir el anti-eco con algo que nunca se sincronizó.
+                    if let Some(ClipItem { text, sensitive }) = clipboard.read() {
+                        if !sensitive
+                            && !text.is_empty()
+                            && last_synced.as_deref() != Some(text.as_str())
+                        {
+                            let message = Message::Clipboard { text: text.clone() };
+                            // Un marco sobre MAX_FRAME lo rechaza el lector del
+                            // escritorio y con eso cierra la sesión: un texto enorme (el
+                            // JSON escapa, así que `text.len()` no alcanza) se descarta
+                            // en vez de cortar el sync. Se marca sincronizado igual para
+                            // no reintentarlo a cada sondeo.
+                            if encode(&message).len() <= MAX_FRAME {
+                                send(outgoing, message).await?;
+                            }
+                            last_synced = Some(text);
                         }
-                        last_synced = Some(text);
                     }
                 }
+                // Apagado no hace nada (ni siquiera lee el portapapeles). Se recuerda el
+                // estado para detectar el próximo reencendido.
+                was_enabled = enabled;
             }
         }
     }
@@ -244,6 +300,8 @@ mod tests {
         contenido: std::sync::Mutex<Option<String>>,
         /// Si es `true`, `write` falla y no toca el contenido.
         escritura_falla: bool,
+        /// Si es `true`, `read` marca el contenido como sensible.
+        sensitive: std::sync::atomic::AtomicBool,
     }
 
     impl FakeClipboard {
@@ -251,7 +309,19 @@ mod tests {
             FakeClipboard {
                 contenido: std::sync::Mutex::new(Some(texto.to_string())),
                 escritura_falla: false,
+                sensitive: AtomicBool::new(false),
             }
+        }
+        fn sensitive(texto: &str) -> Self {
+            let clip = Self::con(texto);
+            clip.sensitive.store(true, Ordering::Relaxed);
+            clip
+        }
+        /// Cambia el contenido local y su marca de sensible, como si el usuario
+        /// copiara algo nuevo.
+        fn copy(&self, texto: &str, sensitive: bool) {
+            self.set(texto);
+            self.sensitive.store(sensitive, Ordering::Relaxed);
         }
         fn que_no_escribe(texto: &str) -> Self {
             FakeClipboard {
@@ -265,8 +335,11 @@ mod tests {
     }
 
     impl Clipboard for FakeClipboard {
-        fn read(&self) -> Option<String> {
-            self.contenido.lock().unwrap().clone()
+        fn read(&self) -> Option<ClipItem> {
+            self.contenido.lock().unwrap().clone().map(|text| ClipItem {
+                text,
+                sensitive: self.sensitive.load(Ordering::Relaxed),
+            })
         }
         fn write(&self, text: &str) -> bool {
             if self.escritura_falla {
@@ -336,9 +409,14 @@ mod tests {
         to_run_tx.send(Ok(Message::Ping)).await.unwrap();
         drop(to_run_tx); // cierra el canal → el bucle termina ordenado
 
-        run_loop(&mut to_run_rx, &from_run_tx, &FakeClipboard::default())
-            .await
-            .unwrap();
+        run_loop(
+            &mut to_run_rx,
+            &from_run_tx,
+            &FakeClipboard::default(),
+            &AtomicBool::new(true),
+        )
+        .await
+        .unwrap();
         assert_eq!(from_run_rx.recv().await, Some(Message::Pong));
     }
 
@@ -352,10 +430,19 @@ mod tests {
         F: FnOnce(mpsc::Sender<Result<Message, SessionError>>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        run_with(clip, &AtomicBool::new(true), guion).await
+    }
+
+    /// Igual que [`correr`], con el estado del interruptor del portapapeles.
+    async fn run_with<F, Fut>(clip: &FakeClipboard, enabled: &AtomicBool, guion: F) -> Vec<Message>
+    where
+        F: FnOnce(mpsc::Sender<Result<Message, SessionError>>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(8);
         let (from_run_tx, mut from_run_rx) = mpsc::channel::<Message>(8);
         let (resultado, ()) = tokio::join!(
-            run_loop(&mut to_run_rx, &from_run_tx, clip),
+            run_loop(&mut to_run_rx, &from_run_tx, clip, enabled),
             guion(to_run_tx)
         );
         resultado.unwrap();
@@ -385,16 +472,19 @@ mod tests {
             tokio::time::sleep(UN_SONDEO).await; // pasa un sondeo
         })
         .await;
-        assert_eq!(clip.read().as_deref(), Some("desde el escritorio"));
+        assert_eq!(
+            clip.read().map(|c| c.text).as_deref(),
+            Some("desde el escritorio")
+        );
         assert!(salida.is_empty(), "no debe rebotar: {salida:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn un_cambio_local_se_empuja_al_escritorio() {
         let clip = FakeClipboard::con("viejo");
-        let c = &clip;
+        let clip_ref = &clip;
         let salida = correr(&clip, |tx| async move {
-            c.set("copiado en el teléfono");
+            clip_ref.set("copiado en el teléfono");
             tokio::time::sleep(UN_SONDEO).await;
             drop(tx);
         })
@@ -410,7 +500,7 @@ mod tests {
             tokio::time::sleep(UN_SONDEO).await;
         })
         .await;
-        assert_eq!(clip.read().as_deref(), Some("intacto"));
+        assert_eq!(clip.read().map(|c| c.text).as_deref(), Some("intacto"));
         assert!(salida.is_empty());
     }
 
@@ -430,9 +520,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn un_cambio_local_se_empuja_una_sola_vez() {
         let clip = FakeClipboard::default();
-        let c = &clip;
+        let clip_ref = &clip;
         let salida = correr(&clip, |tx| async move {
-            c.set("uno");
+            clip_ref.set("uno");
             tokio::time::sleep(UN_SONDEO * 3).await; // varios sondeos, un solo envío
             drop(tx);
         })
@@ -448,9 +538,9 @@ mod tests {
             tokio::time::sleep(UN_SONDEO).await;
         })
         .await;
-        assert_eq!(clip.read().as_deref(), Some("viejo")); // no se escribió
-                                                           // Si se hubiera marcado "nuevo" como sincronizado, el sondeo vería "viejo"
-                                                           // como un cambio local y lo empujaría de vuelta al escritorio.
+        assert_eq!(clip.read().map(|c| c.text).as_deref(), Some("viejo")); // no se escribió
+                                                                           // Si se hubiera marcado "nuevo" como sincronizado, el sondeo vería "viejo"
+                                                                           // como un cambio local y lo empujaría de vuelta al escritorio.
         assert!(salida.is_empty(), "no debe rebotar el viejo: {salida:?}");
     }
 
@@ -461,9 +551,9 @@ mod tests {
         let enorme = "\"".repeat(700_000);
         assert!(encode(&clip_msg(&enorme)).len() > MAX_FRAME);
         let clip = FakeClipboard::default();
-        let c = &clip;
+        let clip_ref = &clip;
         let salida = correr(&clip, |tx| async move {
-            c.set(&enorme);
+            clip_ref.set(&enorme);
             tokio::time::sleep(UN_SONDEO * 3).await; // y tampoco se reintenta
             drop(tx);
         })
@@ -476,13 +566,138 @@ mod tests {
         let grande = "\"".repeat(500_000); // ~1 000 000 bytes codificado
         assert!(encode(&clip_msg(&grande)).len() <= MAX_FRAME);
         let clip = FakeClipboard::default();
-        let c = &clip;
+        let clip_ref = &clip;
         let salida = correr(&clip, |tx| async move {
-            c.set(&grande);
+            clip_ref.set(&grande);
             tokio::time::sleep(UN_SONDEO).await;
             drop(tx);
         })
         .await;
         assert_eq!(salida.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_item_sensible_no_se_empuja_al_escritorio() {
+        let clip = FakeClipboard::con("viejo");
+        let clip_ref = &clip;
+        let salida = correr(&clip, |tx| async move {
+            clip_ref.copy("contraseña-secreta", true);
+            tokio::time::sleep(UN_SONDEO * 3).await;
+            drop(tx);
+        })
+        .await;
+        assert!(salida.is_empty(), "un sensible no debe salir: {salida:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_item_no_sensible_si_se_empuja_al_escritorio() {
+        let clip = FakeClipboard::con("viejo");
+        let clip_ref = &clip;
+        let salida = correr(&clip, |tx| async move {
+            clip_ref.copy("texto común", false);
+            tokio::time::sleep(UN_SONDEO).await;
+            drop(tx);
+        })
+        .await;
+        assert_eq!(salida, vec![clip_msg("texto común")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lo_sensible_ya_copiado_al_conectar_no_se_empuja() {
+        let clip = FakeClipboard::sensitive("clave");
+        let salida = correr(&clip, |tx| async move {
+            tokio::time::sleep(UN_SONDEO * 2).await;
+            drop(tx);
+        })
+        .await;
+        assert!(salida.is_empty(), "{salida:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn con_el_interruptor_apagado_un_cambio_local_no_se_empuja() {
+        let clip = FakeClipboard::con("viejo");
+        let clip_ref = &clip;
+        let salida = run_with(&clip, &AtomicBool::new(false), |tx| async move {
+            clip_ref.copy("copiado con el sync apagado", false);
+            tokio::time::sleep(UN_SONDEO * 3).await;
+            drop(tx);
+        })
+        .await;
+        assert!(salida.is_empty(), "apagado no debe empujar: {salida:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn con_el_interruptor_apagado_lo_que_llega_no_se_escribe() {
+        let clip = FakeClipboard::con("intacto");
+        let salida = run_with(&clip, &AtomicBool::new(false), |tx| async move {
+            tx.send(Ok(clip_msg("desde el escritorio"))).await.unwrap();
+            tokio::time::sleep(UN_SONDEO).await;
+        })
+        .await;
+        assert_eq!(clip.read().map(|c| c.text).as_deref(), Some("intacto"));
+        assert!(salida.is_empty(), "{salida:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn con_el_interruptor_apagado_la_sesion_sigue_viva() {
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
+        let (from_run_tx, mut from_run_rx) = mpsc::channel::<Message>(4);
+        to_run_tx.send(Ok(Message::Ping)).await.unwrap();
+        drop(to_run_tx);
+
+        run_loop(
+            &mut to_run_rx,
+            &from_run_tx,
+            &FakeClipboard::default(),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_run_rx.recv().await, Some(Message::Pong));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lo_copiado_mientras_estaba_apagado_no_se_empuja_al_reencender() {
+        let clip = FakeClipboard::con("viejo");
+        let clip_ref = &clip;
+        let enabled = AtomicBool::new(false);
+        let enabled_ref = &enabled;
+        let salida = run_with(&clip, &enabled, |tx| async move {
+            clip_ref.copy("copiado con el sync apagado", false);
+            tokio::time::sleep(UN_SONDEO).await; // sondeo apagado: se descarta
+            enabled_ref.store(true, Ordering::Relaxed);
+            tokio::time::sleep(UN_SONDEO).await; // reenciende: resiembra, no empuja
+            tokio::time::sleep(UN_SONDEO).await; // y sigue sin empujarlo
+            drop(tx);
+        })
+        .await;
+        assert!(
+            salida.is_empty(),
+            "lo copiado apagado no debe salir al reencender: {salida:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tras_reencender_lo_que_se_copia_despues_si_se_empuja() {
+        let clip = FakeClipboard::con("viejo");
+        let clip_ref = &clip;
+        let enabled = AtomicBool::new(false);
+        let enabled_ref = &enabled;
+        let salida = run_with(&clip, &enabled, |tx| async move {
+            clip_ref.copy("X apagado", false);
+            tokio::time::sleep(UN_SONDEO).await;
+            enabled_ref.store(true, Ordering::Relaxed);
+            tokio::time::sleep(UN_SONDEO).await; // resiembra con X, sin empujar
+            clip_ref.copy("Y encendido", false);
+            tokio::time::sleep(UN_SONDEO).await; // Y sí sale
+            tx.send(Ok(clip_msg("del escritorio"))).await.unwrap();
+            tokio::time::sleep(UN_SONDEO).await;
+        })
+        .await;
+        assert_eq!(salida, vec![clip_msg("Y encendido")]);
+        assert_eq!(
+            clip.read().map(|c| c.text).as_deref(),
+            Some("del escritorio")
+        );
     }
 }

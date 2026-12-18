@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use vasak_connect_protocol::wire::{DeviceKind, Message, PeerInfo, PROTOCOL_VERSION, SERVICE_TYPE};
 
 use super::identity::{self, Identity};
+use super::prefs;
 use super::store::{self, PairedPeer};
 use super::transport::{self, Session, SessionError};
 use super::{
@@ -397,12 +399,24 @@ struct AppClipboard {
 }
 
 impl sync::Clipboard for AppClipboard {
-    fn read(&self) -> Option<String> {
+    fn read(&self) -> Option<sync::ClipItem> {
         self.app
             .clipboard()
             .read_text()
             .ok()
             .filter(|t| !t.is_empty())
+            .map(|text| sync::ClipItem {
+                text,
+                // Limitación del plugin: `clipboard-manager` sólo entrega el texto,
+                // no la marca `EXTRA_IS_SENSITIVE` del `ClipDescription` de Android.
+                // Leerla de verdad necesita acceso nativo (Kotlin/JNI a
+                // `ClipboardManager.getPrimaryClipDescription()`), que excede este
+                // cambio y queda para un seguimiento. Hasta cablearlo se informa
+                // `false`: la plomería ya está, así que en cuanto el impl devuelva
+                // `sensitive: true` el bucle deja de empujar ese ítem al escritorio,
+                // sin tocar nada más.
+                sensitive: false,
+            })
     }
     fn write(&self, text: &str) -> bool {
         self.app.clipboard().write_text(text.to_string()).is_ok()
@@ -474,8 +488,14 @@ async fn sync_connect(
             connected: true,
         },
     );
+    // El interruptor del usuario: el bucle lo consulta en vivo. Se sembró desde las
+    // preferencias persistidas una sola vez al arrancar (ver `init`) y lo mantiene al
+    // día `set_clipboard_sync_enabled`; acá sólo se toma la referencia compartida. No
+    // se vuelve a leer del disco al conectar, para no pisar con un valor viejo un
+    // cambio que la persona haya hecho en el ínterin.
+    let clipboard_enabled = state.clipboard_enabled.clone();
     let clipboard = AppClipboard { app: app.clone() };
-    let result = sync::run_loop(&mut in_rx, &out_tx, &clipboard).await;
+    let result = sync::run_loop(&mut in_rx, &out_tx, &clipboard, &clipboard_enabled).await;
     let _ = app.emit(
         SYNC_STATUS,
         SyncStatusPayload {
@@ -486,6 +506,40 @@ async fn sync_connect(
     result.map_err(|e| e.to_string())
 }
 
+// ── Preferencias ───────────────────────────────────────────────────────────────
+
+/// Si la sincronización del portapapeles está encendida (preferencia persistida).
+/// La interfaz la lee al montar para mostrar el interruptor en su estado real.
+#[tauri::command]
+async fn clipboard_sync_enabled(app: AppHandle) -> Result<bool, String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    Ok(prefs::load(&dir).await.clipboard_sync_enabled)
+}
+
+/// Cambia el interruptor de la sincronización del portapapeles y lo persiste.
+/// Toma efecto en vivo sobre una sesión abierta: el bucle consulta el átomo
+/// compartido en cada sondeo y en cada mensaje entrante.
+#[tauri::command]
+async fn set_clipboard_sync_enabled(
+    app: AppHandle,
+    state: State<'_, ChannelState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    // Persistir primero: si el guardado falla, el interruptor no cambia de estado
+    // (ni en disco ni en la sesión viva), así los dos quedan siempre coherentes.
+    prefs::save(
+        &dir,
+        &prefs::Prefs {
+            clipboard_sync_enabled: enabled,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    state.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Registra el estado del canal y sus comandos en el `Builder`.
 ///
 /// Concreto a `Wry` a propósito: `generate_handler!` resuelve `AppHandle`
@@ -494,6 +548,22 @@ async fn sync_connect(
 pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
         .manage(ChannelState::default())
+        // Se siembra el interruptor del portapapeles desde las preferencias
+        // persistidas UNA sola vez, al arrancar: el átomo arranca en encendido y acá
+        // toma el valor guardado. Después lo mantiene al día `set_clipboard_sync_enabled`
+        // (escribe disco y átomo juntos), así que no hace falta releer al conectar. La
+        // lectura es un JSON diminuto; `block_on` en el `setup` (hilo principal, antes
+        // del bucle de eventos) es inofensivo. Si el dir o la lectura fallan, queda el
+        // default encendido.
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                let saved = tauri::async_runtime::block_on(prefs::load(&dir));
+                app.state::<ChannelState>()
+                    .clipboard_enabled
+                    .store(saved.clipboard_sync_enabled, Ordering::Relaxed);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             discovery_start,
             discovery_stop,
@@ -501,6 +571,8 @@ pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             pair_request,
             pair_confirm,
             paired_peers,
-            sync_connect
+            sync_connect,
+            clipboard_sync_enabled,
+            set_clipboard_sync_enabled
         ])
 }

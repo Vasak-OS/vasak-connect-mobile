@@ -30,3 +30,8 @@ inicio:
     rejected_peer: The desktop rejected pairing.
     aborted: Pairing was interrupted for safety. Try again.
     error: Pairing could not be completed.
+  ajustes:
+    titulo: Settings
+    portapapeles:
+      label: Sync the clipboard
+      descripcion: Copy on the phone and paste on the desktop, and back.

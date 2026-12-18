@@ -16,11 +16,13 @@ mod commands;
 mod discovery;
 mod identity;
 mod pairing;
+mod prefs;
 mod store;
 mod sync;
 mod transport;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -59,9 +61,24 @@ const SYNC_STATUS: &str = "sync-status";
 
 /// Estado del canal, administrado por Tauri. El `Mutex` alcanza: las operaciones
 /// son cortas (tomar el candado, mutar el mapa, soltar) y no hay `.await` adentro.
-#[derive(Default)]
 pub struct ChannelState {
     inner: Mutex<Inner>,
+    /// El interruptor del usuario para la sincronización del portapapeles,
+    /// compartido con el bucle de sincronización que lo consulta en vivo. Va fuera
+    /// del `Mutex` a propósito: el bucle lo lee en cada sondeo y en cada mensaje
+    /// entrante sin tomar el candado, y `set_clipboard_sync_enabled` lo cambia en
+    /// vivo. Arranca encendido (el comportamiento de siempre) y se siembra desde
+    /// las preferencias persistidas al conectar.
+    clipboard_enabled: Arc<AtomicBool>,
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        ChannelState {
+            inner: Mutex::default(),
+            clipboard_enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 #[derive(Default)]
