@@ -15,6 +15,12 @@ build
 local.properties
 key.properties
 keystore.properties
+# Binarios de firma: gen/android ahora se versiona, así que estos no deben
+# poder stagearse ni aunque alguien guarde una keystore acá.
+*.jks
+*.keystore
+*.p12
+*.pfx
 
 /.tauri
 /tauri.settings.gradle

@@ -47,8 +47,13 @@ bunx tauri android dev                            # emulador o dispositivo
 bunx tauri android build                          # .apk / .aab
 ```
 
-`tauri android init` genera el proyecto Gradle en `src-tauri/gen/android/`, que no
-se versiona (lo regenera el init). Hay que correrlo una vez por checkout.
+El proyecto Gradle en `src-tauri/gen/android/` **se versiona**: un checkout ya lo
+incluye, con el manifest y `MainActivity.kt` que habilitan el multicast para el
+descubrimiento mDNS. No hay que correr `tauri android init` por checkout; sólo
+sirve para regenerarlo, y desde Tauri 2.12 no pisa esos archivos ya existentes. Si
+una regeneración los borrara, restaurá con `git checkout -- src-tauri/gen/android`
+y verificá con `bun test tests/android-multicast.test.ts` — la guarda que exige el
+permiso de multicast y el `MulticastLock`.
 
 ### iOS
 
