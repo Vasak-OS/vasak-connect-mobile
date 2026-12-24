@@ -165,6 +165,16 @@ mod tests {
     }
 
     #[test]
+    fn el_movil_habla_el_protocolo_4_que_el_escritorio_acepta() {
+        // El HELLO del móvil se arma con `PROTOCOL_VERSION` (commands.rs): con la
+        // 0.9 del crate valía 2 y el daemon 0.12 lo rechazaba.
+        assert_eq!(PROTOCOL_VERSION, 4);
+        assert!(vasak_connect_protocol::pure::protocol_compatible(
+            PROTOCOL_VERSION
+        ));
+    }
+
+    #[test]
     fn el_snapshot_lista_solo_lo_que_anuncia_cada_par() {
         let mut inner = Inner::default();
         inner.remember(discovered("a", "a.local."));
