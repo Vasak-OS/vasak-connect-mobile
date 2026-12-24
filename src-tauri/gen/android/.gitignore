@@ -1,0 +1,26 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+key.properties
+keystore.properties
+# Binarios de firma: gen/android ahora se versiona, así que estos no deben
+# poder stagearse ni aunque alguien guarde una keystore acá.
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+/.tauri
+/tauri.settings.gradle
