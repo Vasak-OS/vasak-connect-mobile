@@ -108,9 +108,15 @@ mod tests {
             ("id".into(), device_id_from_fingerprint(FP)),
             ("name".into(), "Escritorio de Joaco".into()),
             ("kind".into(), "desktop".into()),
-            ("proto".into(), "2".into()),
+            ("proto".into(), "4".into()),
             ("fp".into(), FP.into()),
         ]
+    }
+
+    #[test]
+    fn un_anuncio_con_el_protocolo_4_del_escritorio_se_acepta() {
+        let d = resolved(&servicio(&txt_valido())).expect("el proto 4 debería resolver");
+        assert_eq!(d.peer.protocol_version, 4);
     }
 
     #[test]
