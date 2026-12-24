@@ -1,6 +1,6 @@
 [package]
 name = "vasak-connect-mobile"
-version = "0.6.2"
+version = "0.6.3"
 description = "Compañero móvil de VasakOS: vincula el teléfono con el escritorio"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -44,7 +44,12 @@ serde_json = "1"
 # (`vsk-journal`) se quedaron en el escritorio: en un teléfono no hay clic
 # derecho ni journal, y sus crates no compilan para Android. El `gtk` de la
 # plantilla estaba sólo para mover la ventana sin decoración, que tampoco existe.
-tauri-plugin-i18n-vsk = "2.1.1"
+tauri-plugin-i18n-vsk = "2.4.0"
+# El idioma del sistema para el selector del plugin de i18n. En escritorio lee
+# las env POSIX; en Android/iOS lo pide por la API nativa (JNI). Hace falta
+# justamente porque leer las env a mano no funciona en Android: el proceso no
+# las tiene y la aplicación quedaba siempre en el idioma de reserva.
+sys-locale = "0.3"
 tauri-plugin-shell = "2"
 # El portapapeles del teléfono (lee/escribe texto), para espejarlo con el del
 # escritorio por el canal. Oficial, compila para Android/iOS.

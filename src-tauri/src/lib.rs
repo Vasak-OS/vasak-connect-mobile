@@ -22,13 +22,16 @@ pub fn run() {
 fn construir_app() -> tauri::Builder<tauri::Wry> {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
-        // El idioma de la sesión. **Con la ruta explícita de los catálogos**:
-        // el plugin sólo prueba rutas relativas al ejecutable y al directorio
-        // de trabajo, y ninguna existe cuando el binario está en /usr/bin. Sin
-        // esto, un paquete instalado muestra las claves crudas
-        // («views.home.title») en lugar de los textos. Ver `locales.rs`.
-        .plugin(tauri_plugin_i18n_vsk::init_with_path(
+        // El idioma de la sesión. **Con los catálogos embebidos en el binario**:
+        // en Android y en iOS no existe ningún directorio de catálogos en disco
+        // —ni la ruta relativa al ejecutable ni `/usr/share`—, así que sin datos
+        // embebidos la interfaz sale en claves crudas («inicio.titulo» en lugar
+        // del texto). `directorio()` se sigue pasando como override de
+        // desarrollo: en escritorio le gana a lo embebido para cambiar un texto
+        // sin recompilar. Ver `locales.rs`.
+        .plugin(tauri_plugin_i18n_vsk::init_with_data(
             Some(locales::idioma_del_sistema()),
+            locales::catalogos_embebidos(),
             locales::directorio(),
         ))
         .plugin(tauri_plugin_shell::init())
