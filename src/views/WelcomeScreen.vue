@@ -18,6 +18,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { EmptyState, StatusDot, SwitchRow } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import SecondScreen from '@/views/SecondScreen.vue';
 
 /** Lo que anuncia un escritorio, igual que `PeerInfo` del contrato (`wire`). */
 interface Peer {
@@ -304,6 +305,9 @@ onUnmounted(() => {
           @update:model-value="setClipboardSync" />
       </div>
     </section>
+
+    <!-- Segunda pantalla: sólo con un escritorio conectado (hace falta una sesión viva). -->
+    <SecondScreen v-if="connected.length > 0" />
 
     <!-- Diálogo del SAS: mientras hay un pareo en curso. -->
     <div

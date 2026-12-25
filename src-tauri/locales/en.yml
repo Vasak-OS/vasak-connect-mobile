@@ -44,3 +44,13 @@ touchpad:
   leftClick: Left click
   rightClick: Right click
   noConnection: Not connected to the desktop. Pair and connect a desktop from Home.
+segundaPantalla:
+  titulo: Second screen
+  descripcion: Use the phone as an extended display for the desktop.
+  activar: Use as second screen
+  iniciando: Starting…
+  cortar: Stop
+  error: The second screen could not be kept.
+  sinRespuesta: The desktop did not answer. Check that it is on and that the feature is available.
+  errorSetup: Could not listen for second screen events.
+  reintentar: Retry

@@ -1,6 +1,6 @@
 [package]
 name = "vasak-connect-mobile"
-version = "0.6.4"
+version = "0.7.1"
 description = "Compañero móvil de VasakOS: vincula el teléfono con el escritorio"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -61,7 +61,7 @@ tauri-plugin-clipboard-manager = "2"
 # el framing, el pinning del certificado, el compromiso y la derivación del SAS, y
 # la máquina de estados del pareo. Las dos puntas corren la MISMA lógica; acá se
 # reúsa, no se reimplementa.
-vasak-connect-protocol = { version = "0.14", default-features = false }
+vasak-connect-protocol = { version = "0.15", default-features = false }
 
 # Descubrimiento de escritorios por mDNS (el daemon anuncia `_vasakconnect._tcp`).
 # El parseo del registro TXT a `PeerInfo` lo hace `pure::parse_peer_txt`.
@@ -79,6 +79,10 @@ rcgen = "0.14"
 ring = "0.17"
 hex = "0.4"
 zeroize = "1"
+# Los marcos de la segunda pantalla (JPEG) se empujan al webview como data-URL
+# base64: un evento de Tauri viaja como JSON, y un `Vec<u8>` crudo se infla a un
+# arreglo de números enorme. Puro Rust, compila en Android/iOS.
+base64 = "0.22"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "net", "io-util", "macros", "time", "fs"] }
 
 # Plugins sólo de escritorio, porque sus crates no compilan para Android:
