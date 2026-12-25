@@ -6,26 +6,33 @@
 //! `commands.rs`. La lógica que SÍ se prueba vive en los otros módulos del canal
 //! (framing, pareo, identidad, almacén, descubrimiento) y en `super`.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use mdns_sd::ServiceDaemon;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
-use vasak_connect_protocol::wire::{DeviceKind, Message, PeerInfo, PROTOCOL_VERSION, SERVICE_TYPE};
+use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
+use vasak_connect_protocol::wire::{
+    DeviceKind, Message, PeerInfo, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
+    SERVICE_TYPE,
+};
 
 use super::identity::{self, Identity};
 use super::prefs;
+use super::screencast::{self, ScreencastSink, ScreencastStream};
 use super::store::{self, PairedPeer};
 use super::transport::{self, Session, SessionError};
 use super::{
     apply_event, pairing, snapshot, sync, ChannelState, PAIRING_RESULT, PAIRING_SAS, PEERS_CHANGED,
-    SELF_NAME, SYNC_STATUS,
+    SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE, SELF_NAME, SYNC_STATUS,
 };
 
 /// Cuánto se le da a un pareo antes de cortarlo. Un escritorio que acepta el TCP
@@ -488,6 +495,26 @@ async fn sync_connect(
             connected: true,
         },
     );
+    // Se publica el emisor de la sesión para que los comandos de segunda pantalla
+    // (`second_screen_start`/`stop`) puedan inyectarle mensajes salientes sin ser
+    // dueños del socket. Se quita al cortarse la sesión (más abajo).
+    if let Ok(mut slot) = state.session_out.lock() {
+        *slot = Some(out_tx.clone());
+    }
+
+    // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
+    // side-stream contra la misma IP del escritorio y el `payload_port` ofrecido,
+    // con la misma identidad y el mismo pinning que la sesión de control, y empuja
+    // cada JPEG al webview. Comparte el registro de flujos con el estado para poder
+    // cortarlos desde un comando.
+    let screencast = SessionScreencast {
+        app: app.clone(),
+        peer_ip: addr.ip(),
+        identity: identity.clone(),
+        pinned: pinned.clone(),
+        manager: state.screencast.clone(),
+    };
+
     // El interruptor del usuario: el bucle lo consulta en vivo. Se sembró desde las
     // preferencias persistidas una sola vez al arrancar (ver `init`) y lo mantiene al
     // día `set_clipboard_sync_enabled`; acá sólo se toma la referencia compartida. No
@@ -495,7 +522,31 @@ async fn sync_connect(
     // cambio que la persona haya hecho en el ínterin.
     let clipboard_enabled = state.clipboard_enabled.clone();
     let clipboard = AppClipboard { app: app.clone() };
-    let result = sync::run_loop(&mut in_rx, &out_tx, &clipboard, &clipboard_enabled).await;
+    let result = sync::run_loop(
+        &mut in_rx,
+        &out_tx,
+        &clipboard,
+        &clipboard_enabled,
+        &screencast,
+    )
+    .await;
+
+    // La sesión se cayó: se abortan los lectores de segunda pantalla que hayan
+    // quedado vivos y se retira el emisor publicado, para que un comando posterior no
+    // crea que hay sesión. Antes de avisar «desconectado». Se emite «inactivo» por
+    // cada flujo abortado para que el webview limpie el overlay y no se quede con el
+    // último cuadro congelado.
+    for id in state.screencast.abort_all() {
+        emit_state(
+            &app,
+            &id,
+            false,
+            Some("la sesión con el escritorio se cortó".to_string()),
+        );
+    }
+    if let Ok(mut slot) = state.session_out.lock() {
+        *slot = None;
+    }
     let _ = app.emit(
         SYNC_STATUS,
         SyncStatusPayload {
@@ -504,6 +555,261 @@ async fn sync_connect(
         },
     );
     result.map_err(|e| e.to_string())
+}
+
+// ── Segunda pantalla ───────────────────────────────────────────────────────────
+
+/// Lo que viaja en el evento [`SECOND_SCREEN_FRAME`]: un marco listo para pintar.
+#[derive(Clone, Serialize)]
+pub(crate) struct ScreencastFramePayload {
+    /// El id del flujo, para que la capa Vue sepa a qué display pertenece.
+    id: String,
+    /// `data:image/jpeg;base64,…`, directo al `src` de un `<img>`.
+    data_url: String,
+}
+
+/// Lo que viaja en el evento [`SECOND_SCREEN_STATE`]: cambió el estado de un flujo.
+#[derive(Clone, Serialize)]
+pub(crate) struct ScreencastStatePayload {
+    id: String,
+    /// `true` cuando el flujo arrancó y llegan marcos; `false` al cortarse o fallar.
+    active: bool,
+    /// El motivo cuando se cortó por un error (códec no soportado, caída del
+    /// side-stream); `None` en un corte ordenado.
+    message: Option<String>,
+}
+
+/// El registro de los flujos de segunda pantalla activos, por id. Guarda el
+/// `JoinHandle` del lector de cada side-stream para poder abortarlo cuando el
+/// escritorio o la persona cortan, o cuando se cae la sesión. Lo comparten (vía
+/// `Arc` en [`ChannelState`]) el sumidero que corre en el bucle y los comandos.
+#[derive(Default)]
+pub(crate) struct ScreencastManager {
+    tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl ScreencastManager {
+    /// Anota el lector de un flujo. Si ya había uno con ese id (un reofrecimiento),
+    /// se aborta el viejo antes de reemplazarlo: nunca quedan dos leyendo el mismo.
+    fn register(&self, id: String, handle: tauri::async_runtime::JoinHandle<()>) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = tasks.insert(id, handle) {
+            old.abort();
+        }
+    }
+
+    /// Saca del mapa el lector de un flujo que terminó solo (EOF o error), sin
+    /// abortarlo: lo llama la propia tarea al salir, para no dejar `JoinHandle`
+    /// muertos acumulándose. Un lector abortado no llega acá (abort cancela la tarea
+    /// antes de su cola), así que esto sólo corre para cierres naturales.
+    fn finish(&self, id: &str) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    /// Aborta el lector del flujo con este id, si lo hay. Devuelve `true` si había
+    /// uno en el mapa.
+    fn abort(&self, id: &str) -> bool {
+        let handle = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        match handle {
+            Some(handle) => {
+                handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Aborta todos los lectores que sigan vivos (al caerse la sesión) y devuelve sus
+    /// ids, para que el llamador emita el estado «inactivo» de cada uno: si no, el
+    /// webview se queda con el último cuadro congelado. Los que ya habían terminado
+    /// solos no se reportan —su estado ya se emitió al cerrarse— ni se abortan.
+    fn abort_all(&self) -> Vec<String> {
+        let drained: Vec<(String, tauri::async_runtime::JoinHandle<()>)> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        let mut aborted = Vec::new();
+        for (id, handle) in drained {
+            if !handle.inner().is_finished() {
+                handle.abort();
+                aborted.push(id);
+            }
+        }
+        aborted
+    }
+}
+
+/// El sumidero de segunda pantalla de una sesión viva. Lleva lo que hace falta para
+/// abrir el side-stream (IP del escritorio, identidad TLS, huella fijada) y el
+/// `AppHandle` para emitir al webview. Vive en `sync_connect` mientras la sesión
+/// está en pie y lo invoca el bucle de sincronización.
+struct SessionScreencast {
+    app: AppHandle,
+    peer_ip: IpAddr,
+    identity: Arc<Identity>,
+    pinned: String,
+    manager: Arc<ScreencastManager>,
+}
+
+impl ScreencastSink for SessionScreencast {
+    fn start(&self, stream: ScreencastStream) {
+        // En este corte sólo MJPEG: cada marco es un JPEG que la capa Vue pinta en un
+        // `<img>`. Otro códec se informa como no soportado en vez de abrir un flujo
+        // que no se podría mostrar (el enum tiene H264 reservado para más adelante).
+        if stream.codec != ScreencastCodec::Mjpeg {
+            emit_state(
+                &self.app,
+                &stream.id,
+                false,
+                Some(format!("códec no soportado: {}", stream.codec.as_str())),
+            );
+            return;
+        }
+        let side_addr = SocketAddr::new(self.peer_ip, stream.payload_port);
+        let app = self.app.clone();
+        let identity = self.identity.clone();
+        let pinned = self.pinned.clone();
+        let id = stream.id.clone();
+        let manager = self.manager.clone();
+        // Se lee en una tarea aparte para no bloquear el bucle de sincronización.
+        let handle = tauri::async_runtime::spawn(async move {
+            let outcome = receive_stream(&app, side_addr, &identity, &pinned, &id).await;
+            // Cierre del flujo: EOF limpio (`Ok`) o un motivo. En los dos casos se
+            // avisa «inactivo» para que la interfaz oculte el display.
+            emit_state(&app, &id, false, outcome.err());
+            // Y se saca del registro para no dejar el `JoinHandle` muerto. Un abort no
+            // llega acá (cancela la tarea antes de esta línea), así que sólo los
+            // cierres naturales se auto-remueven.
+            manager.finish(&id);
+        });
+        self.manager.register(stream.id, handle);
+    }
+
+    fn stop(&self, id: &str) {
+        // Lo cortó el escritorio (`ScreencastStop`): se aborta el lector —que no
+        // correrá su cierre— y se avisa «inactivo» acá.
+        self.manager.abort(id);
+        emit_state(&self.app, id, false, None);
+    }
+}
+
+/// Abre el side-stream, verifica el pinning y bombea los marcos al webview hasta que
+/// el escritorio cierra el flujo. `Ok` es un cierre limpio (EOF); el error es el
+/// motivo del corte.
+async fn receive_stream(
+    app: &AppHandle,
+    side_addr: SocketAddr,
+    identity: &Identity,
+    pinned: &str,
+    id: &str,
+) -> Result<(), String> {
+    // Con tope de tiempo, igual que la sesión de control: un escritorio que acepta el
+    // TCP pero no completa el TLS no puede dejar el intento colgado (y con él el
+    // estado `starting` en el webview para siempre).
+    let session = match tokio::time::timeout(CONNECT_TIMEOUT, Session::connect(side_addr, identity))
+        .await
+    {
+        Ok(result) => result.map_err(|e| e.to_string())?,
+        Err(_) => return Err("el escritorio no respondió al abrir la segunda pantalla".to_string()),
+    };
+    // El side-stream tiene que presentar el MISMO certificado fijado al parear: es el
+    // mismo escritorio. Si no, se abandona (igual que en la sesión de control).
+    if evaluate_peer_cert(session.peer_fingerprint(), Some(pinned)) != TrustDecision::Trusted {
+        return Err("el certificado del side-stream no es el del par fijado".to_string());
+    }
+    let (mut read_half, _write_half) = session.split();
+    // Ya conectado y verificado: el flujo arrancó.
+    emit_state(app, id, true, None);
+    screencast::pump_stream(&mut read_half, |frame| emit_frame(app, id, frame))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Emite un marco al webview como data-URL base64. Mejor esfuerzo: un fallo de
+/// emisión no corta el flujo.
+fn emit_frame(app: &AppHandle, id: &str, jpeg: &[u8]) {
+    let data_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    );
+    let _ = app.emit(
+        SECOND_SCREEN_FRAME,
+        ScreencastFramePayload {
+            id: id.to_string(),
+            data_url,
+        },
+    );
+}
+
+/// Emite el cambio de estado de un flujo al webview.
+fn emit_state(app: &AppHandle, id: &str, active: bool, message: Option<String>) {
+    let _ = app.emit(
+        SECOND_SCREEN_STATE,
+        ScreencastStatePayload {
+            id: id.to_string(),
+            active,
+            message,
+        },
+    );
+}
+
+/// Pide una segunda pantalla al escritorio con la geometría del teléfono (la capa
+/// Vue, que conoce el tamaño del display, la pasa). Manda un `ScreencastRequest` por
+/// la sesión viva; el escritorio contesta con un `ScreencastOffer` que el bucle
+/// convierte en un flujo (eventos [`SECOND_SCREEN_STATE`]/[`SECOND_SCREEN_FRAME`]).
+/// Falla si no hay una sesión activa.
+#[tauri::command]
+async fn second_screen_start(
+    state: State<'_, ChannelState>,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    density: u32,
+) -> Result<(), String> {
+    let out = {
+        let slot = state.session_out.lock().map_err(|_| "estado envenenado")?;
+        slot.clone()
+    }
+    .ok_or("no hay una sesión activa con un escritorio")?;
+    out.send(Message::ScreencastRequest(ScreencastRequest {
+        width,
+        height,
+        refresh_mhz,
+        density,
+    }))
+    .await
+    .map_err(|_| "la sesión se cerró antes de pedir la segunda pantalla".to_string())
+}
+
+/// Corta la segunda pantalla con este id. Aborta el lector local ya y le avisa al
+/// escritorio (mejor esfuerzo) que deje de transmitir.
+#[tauri::command]
+async fn second_screen_stop(
+    app: AppHandle,
+    state: State<'_, ChannelState>,
+    id: String,
+) -> Result<(), String> {
+    // Cortar el lector local primero: no se espera el eco del escritorio.
+    state.screencast.abort(&id);
+    emit_state(&app, &id, false, None);
+    let out = {
+        let slot = state.session_out.lock().map_err(|_| "estado envenenado")?;
+        slot.clone()
+    };
+    if let Some(out) = out {
+        // Si la sesión ya se cayó, el flujo igual quedó cortado localmente.
+        let _ = out.send(Message::ScreencastStop { id }).await;
+    }
+    Ok(())
 }
 
 // ── Preferencias ───────────────────────────────────────────────────────────────
@@ -573,6 +879,8 @@ pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             paired_peers,
             sync_connect,
             clipboard_sync_enabled,
-            set_clipboard_sync_enabled
+            set_clipboard_sync_enabled,
+            second_screen_start,
+            second_screen_stop
         ])
 }

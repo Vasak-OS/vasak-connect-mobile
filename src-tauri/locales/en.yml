@@ -35,3 +35,11 @@ inicio:
     portapapeles:
       label: Sync the clipboard
       descripcion: Copy on the phone and paste on the desktop, and back.
+segundaPantalla:
+  titulo: Second screen
+  descripcion: Use the phone as an extended display for the desktop.
+  activar: Use as second screen
+  iniciando: Starting…
+  cortar: Stop
+  error: The second screen could not be kept.
+  sinRespuesta: The desktop did not answer. Check that it is on and that the feature is available.

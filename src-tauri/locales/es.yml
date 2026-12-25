@@ -44,3 +44,11 @@ inicio:
     portapapeles:
       label: Sincronizar el portapapeles
       descripcion: Copiá en el teléfono y pegá en el escritorio, y al revés.
+segundaPantalla:
+  titulo: Segunda pantalla
+  descripcion: Usá el teléfono como pantalla extendida del escritorio.
+  activar: Usar como segunda pantalla
+  iniciando: Iniciando…
+  cortar: Cortar
+  error: No se pudo mantener la segunda pantalla.
+  sinRespuesta: El escritorio no respondió. Revisá que esté encendido y que la función esté disponible.

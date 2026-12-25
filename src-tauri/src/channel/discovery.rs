@@ -108,14 +108,20 @@ mod tests {
             ("id".into(), device_id_from_fingerprint(FP)),
             ("name".into(), "Escritorio de Joaco".into()),
             ("kind".into(), "desktop".into()),
-            ("proto".into(), "4".into()),
+            ("proto".into(), PROTOCOL_VERSION.to_string()),
             ("fp".into(), FP.into()),
         ]
     }
 
     #[test]
-    fn un_anuncio_con_el_protocolo_4_del_escritorio_se_acepta() {
-        let d = resolved(&servicio(&txt_valido())).expect("el proto 4 debería resolver");
+    fn un_anuncio_con_un_protocolo_viejo_del_escritorio_se_acepta() {
+        // El descubrimiento no filtra por versión: lista el escritorio y deja la
+        // compatibilidad para el `Hello`. Un anuncio con una versión anterior a la
+        // nuestra resuelve igual, con la versión que anunció.
+        let mut props = txt_valido();
+        props.retain(|(k, _)| k != "proto");
+        props.push(("proto".into(), "4".into()));
+        let d = resolved(&servicio(&props)).expect("un proto viejo debería resolver");
         assert_eq!(d.peer.protocol_version, 4);
     }
 
