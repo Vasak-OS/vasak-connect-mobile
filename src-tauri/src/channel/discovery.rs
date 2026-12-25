@@ -78,7 +78,7 @@ pub fn resolved(info: &ServiceInfo) -> Option<Discovered> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vasak_connect_protocol::wire::{DeviceKind, SERVICE_TYPE};
+    use vasak_connect_protocol::wire::{DeviceKind, PROTOCOL_VERSION, SERVICE_TYPE};
 
     /// Una huella de ejemplo y el `device_id` que de ella deriva —como lo arma un
     /// daemon honesto—, para que los anuncios de prueba pasen el chequeo de
@@ -131,8 +131,8 @@ mod tests {
         assert_eq!(d.peer.device_id, device_id_from_fingerprint(FP));
         assert_eq!(d.peer.name, "Escritorio de Joaco");
         assert_eq!(d.peer.kind, DeviceKind::Desktop);
-        // Lo que anuncia el fixture (`proto` = 4); ya no coincide con el del móvil (5).
-        assert_eq!(d.peer.protocol_version, 4);
+        // Lo que anuncia el fixture: la versión actual del protocolo.
+        assert_eq!(d.peer.protocol_version, PROTOCOL_VERSION);
         assert_eq!(d.peer.fingerprint, FP);
         assert_eq!(
             d.addr,

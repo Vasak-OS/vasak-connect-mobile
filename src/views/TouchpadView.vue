@@ -11,10 +11,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { ActionButton, ThemeIcon } from '@vasakgroup/vue-libvasak';
-import { computed, onUnmounted, ref } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { type PointerInput, TouchpadGestures } from '@/tools/touchpad';
 
 const { t } = useI18n();
+
+/** `App.vue` deja esta vista montada con `v-show`; `shown` dice si está visible. */
+const props = defineProps<{ shown?: boolean }>();
 
 /** `true` cuando el último envío falló por no haber sesión con el escritorio. */
 const offline = ref(false);
@@ -38,6 +41,10 @@ function send(input: PointerInput): void {
 	queueMicrotask(() => {
 		const events = batch;
 		batch = [];
+		// Si la vista se ocultó entre que se agendó el envío y este flush, no se
+		// manda: un flush tardío no debe mover el puntero de la PC ya fuera del
+		// touchpad.
+		if (props.shown === false) return;
 		invoke('send_input', { events }).then(
 			() => {
 				offline.value = false;
@@ -50,6 +57,19 @@ function send(input: PointerInput): void {
 }
 
 const gestures = new TouchpadGestures({ emit: send });
+
+// `onUnmounted` no corre al cambiar de pestaña (la vista queda montada con
+// `v-show`): al ocultarse se cancela el gesto en curso y se olvidan los
+// contactos, para no arrastrar un dedo «apoyado» a la próxima apertura.
+watch(
+	() => props.shown,
+	(shown) => {
+		if (shown === false) {
+			gestures.cancel();
+			contacts.value = 0;
+		}
+	}
+);
 
 function onDown(e: PointerEvent): void {
 	(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);

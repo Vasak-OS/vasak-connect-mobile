@@ -83,7 +83,7 @@ onUnmounted(() => {
     <!-- Las dos vistas siguen montadas (`v-show`, no `v-if`): desmontar el inicio
          soltaría sus escuchas y cortaría el descubrimiento y el pareo en curso. -->
     <WelcomeScreen v-show="view === 'home'" />
-    <TouchpadView v-show="view === 'touchpad'" />
+    <TouchpadView v-show="view === 'touchpad'" :shown="view === 'touchpad'" />
     <nav
       class="sticky bottom-0 grid grid-cols-2 gap-3 border-t border-ui-line-weak bg-ui-surface/70 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <ActionButton
