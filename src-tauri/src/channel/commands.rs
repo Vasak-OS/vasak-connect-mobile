@@ -6,26 +6,33 @@
 //! `commands.rs`. La lógica que SÍ se prueba vive en los otros módulos del canal
 //! (framing, pareo, identidad, almacén, descubrimiento) y en `super`.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use mdns_sd::ServiceDaemon;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
-use vasak_connect_protocol::wire::{DeviceKind, Message, PeerInfo, PROTOCOL_VERSION, SERVICE_TYPE};
+use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
+use vasak_connect_protocol::wire::{
+    DeviceKind, Message, PeerInfo, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
+    SERVICE_TYPE,
+};
 
 use super::identity::{self, Identity};
 use super::prefs;
+use super::screencast::{self, ScreencastSink, ScreencastStream};
 use super::store::{self, PairedPeer};
 use super::transport::{self, Session, SessionError};
 use super::{
-    apply_event, pairing, snapshot, sync, ChannelState, PAIRING_RESULT, PAIRING_SAS, PEERS_CHANGED,
-    SELF_NAME, SYNC_STATUS,
+    apply_event, pairing, snapshot, sync, ChannelState, SessionId, PAIRING_RESULT, PAIRING_SAS,
+    PEERS_CHANGED, SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE, SELF_NAME, SYNC_STATUS,
 };
 
 /// Cuánto se le da a un pareo antes de cortarlo. Un escritorio que acepta el TCP
@@ -488,6 +495,35 @@ async fn sync_connect(
             connected: true,
         },
     );
+    // Id único de esta sesión: marca su emisor y sus lectores de segunda pantalla para
+    // que, al cortarse, se limpien SÓLO sus recursos. Antes, caerse cualquier sesión
+    // abortaba todos los lectores y borraba el emisor publicado, que podía ser el de
+    // otra sesión todavía viva.
+    let session_id = state.next_session.fetch_add(1, Ordering::Relaxed);
+
+    // Se registra el emisor de la sesión para que los comandos de segunda pantalla
+    // (`second_screen_start`/`stop`) puedan inyectarle mensajes salientes sin ser
+    // dueños del socket. Se quita al cortarse la sesión (más abajo).
+    if let Ok(mut table) = state.sessions.lock() {
+        table.register(session_id, out_tx.clone());
+    }
+
+    // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
+    // side-stream contra la misma IP del escritorio y el `payload_port` ofrecido,
+    // con la misma identidad y el mismo pinning que la sesión de control, y empuja
+    // cada JPEG al webview. Comparte el registro de flujos con el estado para poder
+    // cortarlos desde un comando, y lleva el id de sesión y su emisor para marcar sus
+    // lectores y poder pedirle al escritorio que corte una oferta tardía.
+    let screencast = SessionScreencast {
+        app: app.clone(),
+        session: session_id,
+        peer_ip: addr.ip(),
+        identity: identity.clone(),
+        pinned: pinned.clone(),
+        out: out_tx.clone(),
+        manager: state.screencast.clone(),
+    };
+
     // El interruptor del usuario: el bucle lo consulta en vivo. Se sembró desde las
     // preferencias persistidas una sola vez al arrancar (ver `init`) y lo mantiene al
     // día `set_clipboard_sync_enabled`; acá sólo se toma la referencia compartida. No
@@ -495,7 +531,43 @@ async fn sync_connect(
     // cambio que la persona haya hecho en el ínterin.
     let clipboard_enabled = state.clipboard_enabled.clone();
     let clipboard = AppClipboard { app: app.clone() };
-    let result = sync::run_loop(&mut in_rx, &out_tx, &clipboard, &clipboard_enabled).await;
+    let result = sync::run_loop(
+        &mut in_rx,
+        &out_tx,
+        &clipboard,
+        &clipboard_enabled,
+        &screencast,
+    )
+    .await;
+
+    // La sesión se cayó: se limpian SÓLO los recursos de segunda pantalla de ESTA
+    // sesión —sus lectores abiertos y sus pedidos armados que nunca recibieron
+    // oferta— y se retira su emisor de la tabla. Los de otra sesión viva quedan
+    // intactos. Antes de avisar «desconectado». Se emite «inactivo» por cada uno para
+    // que el webview no se quede con el último cuadro congelado ni esperando para
+    // siempre un arranque que ya no llega.
+    let cleanup = state.screencast.abort_session(session_id);
+    for id in cleanup.streams {
+        emit_state(
+            &app,
+            &id,
+            None,
+            false,
+            Some("la sesión con el escritorio se cortó".to_string()),
+        );
+    }
+    for request_id in cleanup.requests {
+        emit_state(
+            &app,
+            &request_id,
+            Some(&request_id),
+            false,
+            Some("la sesión con el escritorio se cortó".to_string()),
+        );
+    }
+    if let Ok(mut table) = state.sessions.lock() {
+        table.remove(session_id);
+    }
     let _ = app.emit(
         SYNC_STATUS,
         SyncStatusPayload {
@@ -504,6 +576,449 @@ async fn sync_connect(
         },
     );
     result.map_err(|e| e.to_string())
+}
+
+// ── Segunda pantalla ───────────────────────────────────────────────────────────
+
+/// Lo que viaja en el evento [`SECOND_SCREEN_FRAME`]: un marco listo para pintar.
+#[derive(Clone, Serialize)]
+pub(crate) struct ScreencastFramePayload {
+    /// El id del flujo, para que la capa Vue sepa a qué display pertenece.
+    id: String,
+    /// `data:image/jpeg;base64,…`, directo al `src` de un `<img>`.
+    data_url: String,
+}
+
+/// Lo que viaja en el evento [`SECOND_SCREEN_STATE`]: cambió el estado de un flujo.
+#[derive(Clone, Serialize)]
+pub(crate) struct ScreencastStatePayload {
+    /// A qué se refiere el evento: el id del flujo (lo asigna el escritorio) una vez
+    /// que arrancó —el mismo que trae cada marco y el que se pasa a
+    /// `second_screen_stop` para cortarlo— o, cuando el pedido falla antes de arrancar
+    /// (no llegó oferta, se cayó la sesión), el `request_id` del pedido.
+    id: String,
+    /// El `request_id` del pedido que originó el flujo, cuando se conoce, para que el
+    /// front pueda confirmar que un `active` es el de SU pedido e ignorar uno tardío
+    /// de un pedido ya cancelado. `None` en cortes iniciados por el escritorio.
+    request_id: Option<String>,
+    /// `true` cuando el flujo arrancó y llegan marcos; `false` al cortarse o fallar.
+    active: bool,
+    /// El motivo cuando se cortó por un error (códec no soportado, caída del
+    /// side-stream, falta de marcos); `None` en un corte ordenado.
+    message: Option<String>,
+}
+
+/// Las sesiones de sincronización vivas y cuál es la actual, con su emisor saliente.
+/// Los comandos de segunda pantalla toman el emisor de la sesión actual para pedir o
+/// cortar un flujo. Reemplaza al slot único de emisor: al caerse una sesión se
+/// remueve SÓLO la suya, y si era la actual se elige otra viva en vez de dejar el
+/// canal sin destino mientras quede alguna en pie. Se comparte por [`ChannelState`].
+#[derive(Default)]
+pub(crate) struct SessionTable {
+    live: HashMap<SessionId, mpsc::Sender<Message>>,
+    current: Option<SessionId>,
+}
+
+impl SessionTable {
+    /// Anota una sesión viva y la deja como actual: la última en conectar es el
+    /// destino por omisión de la segunda pantalla.
+    fn register(&mut self, id: SessionId, out: mpsc::Sender<Message>) {
+        self.live.insert(id, out);
+        self.current = Some(id);
+    }
+
+    /// Remueve una sesión que se cayó. Si era la actual, elige otra viva (cualquiera)
+    /// para no dejar los comandos sin destino mientras quede alguna en pie.
+    fn remove(&mut self, id: SessionId) {
+        self.live.remove(&id);
+        if self.current == Some(id) {
+            self.current = self.live.keys().next().copied();
+        }
+    }
+
+    /// La sesión actual y un clon de su emisor, si hay alguna viva.
+    fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
+        let id = self.current?;
+        self.live.get(&id).map(|out| (id, out.clone()))
+    }
+}
+
+/// Los recursos de segunda pantalla que dejó una sesión que se cayó, para que
+/// `sync_connect` emita su estado «inactivo»: los flujos abiertos que se abortaron
+/// (por su id de flujo) y los pedidos armados que nunca recibieron oferta (por su
+/// `request_id`). Si no se avisara, el webview se quedaría con el último cuadro
+/// congelado o esperando para siempre un arranque que ya no llega.
+struct SessionCleanup {
+    streams: Vec<String>,
+    requests: Vec<String>,
+}
+
+/// El lector de un flujo abierto: su `JoinHandle` y la sesión que lo abrió, para
+/// cortar sólo los de una sesión que se cae.
+struct StreamReader {
+    session: SessionId,
+    handle: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// El registro de la segunda pantalla: los flujos abiertos y los pedidos de arranque
+/// armados que todavía no recibieron su oferta. Lo comparten (vía `Arc` en
+/// [`ChannelState`]) el sumidero que corre en el bucle y los comandos.
+#[derive(Default)]
+pub(crate) struct ScreencastManager {
+    inner: Mutex<ScreencastState>,
+}
+
+#[derive(Default)]
+struct ScreencastState {
+    /// Lectores de side-stream abiertos, por id de flujo (lo asigna el escritorio en
+    /// el `ScreencastOffer`).
+    streams: HashMap<String, StreamReader>,
+    /// Pedidos de arranque armados pero sin oferta todavía, por `request_id` (lo
+    /// genera el front), con la sesión a la que se le mandó el pedido. Una oferta que
+    /// llega sin un pedido armado es tardía —el pedido se canceló— y se descarta.
+    armed: HashMap<String, SessionId>,
+}
+
+impl ScreencastManager {
+    /// Anota el lector de un flujo, marcado con su sesión dueña. Si ya había uno con
+    /// ese id (un reofrecimiento), se aborta el viejo antes de reemplazarlo: nunca
+    /// quedan dos leyendo el mismo.
+    fn register(
+        &self,
+        id: String,
+        session: SessionId,
+        handle: tauri::async_runtime::JoinHandle<()>,
+    ) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = st.streams.insert(id, StreamReader { session, handle }) {
+            old.handle.abort();
+        }
+    }
+
+    /// Saca del mapa el lector de un flujo que terminó solo (EOF o error), sin
+    /// abortarlo: lo llama la propia tarea al salir, para no dejar `JoinHandle`
+    /// muertos acumulándose. Un lector abortado no llega acá (abort cancela la tarea
+    /// antes de su cola), así que esto sólo corre para cierres naturales.
+    fn finish(&self, id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .remove(id);
+    }
+
+    /// Aborta el lector del flujo con este id, si lo hay. Devuelve `true` si había
+    /// uno en el mapa.
+    fn abort(&self, id: &str) -> bool {
+        let reader = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .remove(id);
+        match reader {
+            Some(reader) => {
+                reader.handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Arma un pedido de arranque para una sesión: lo registra para reconocer la
+    /// oferta que llegue después. Lo llama `second_screen_start` antes de mandar el
+    /// `ScreencastRequest`.
+    fn arm(&self, request_id: String, session: SessionId) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed
+            .insert(request_id, session);
+    }
+
+    /// Cancela un pedido armado. Devuelve `true` si lo había. Tras esto, la oferta
+    /// tardía que llegue se descartará por no estar armada.
+    fn disarm(&self, request_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed
+            .remove(request_id)
+            .is_some()
+    }
+
+    /// Consume el pedido armado de una sesión al llegar su oferta y devuelve su
+    /// `request_id`. `None` si no había pedido armado: la oferta es tardía (el pedido
+    /// se canceló) y el llamador la descarta.
+    fn take_armed(&self, session: SessionId) -> Option<String> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = st
+            .armed
+            .iter()
+            .find(|(_, &s)| s == session)
+            .map(|(k, _)| k.clone())?;
+        st.armed.remove(&key);
+        Some(key)
+    }
+
+    /// Limpia los recursos de una sesión que se cayó: aborta sus lectores que sigan
+    /// vivos y descarta sus pedidos armados. Devuelve los ids para que el llamador
+    /// emita «inactivo» de cada uno. Los lectores que ya habían terminado solos no se
+    /// reportan —su estado ya se emitió al cerrarse— ni se abortan. Los de OTRAS
+    /// sesiones quedan intactos.
+    fn abort_session(&self, session: SessionId) -> SessionCleanup {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let owned: Vec<String> = st
+            .streams
+            .iter()
+            .filter(|(_, r)| r.session == session)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut streams = Vec::new();
+        for id in owned {
+            if let Some(reader) = st.streams.remove(&id) {
+                if !reader.handle.inner().is_finished() {
+                    reader.handle.abort();
+                    streams.push(id);
+                }
+            }
+        }
+        let requests: Vec<String> = st
+            .armed
+            .iter()
+            .filter(|(_, &s)| s == session)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &requests {
+            st.armed.remove(key);
+        }
+        SessionCleanup { streams, requests }
+    }
+}
+
+/// El sumidero de segunda pantalla de una sesión viva. Lleva lo que hace falta para
+/// abrir el side-stream (IP del escritorio, identidad TLS, huella fijada) y el
+/// `AppHandle` para emitir al webview. Vive en `sync_connect` mientras la sesión
+/// está en pie y lo invoca el bucle de sincronización.
+struct SessionScreencast {
+    app: AppHandle,
+    session: SessionId,
+    peer_ip: IpAddr,
+    identity: Arc<Identity>,
+    pinned: String,
+    out: mpsc::Sender<Message>,
+    manager: Arc<ScreencastManager>,
+}
+
+impl ScreencastSink for SessionScreencast {
+    fn start(&self, stream: ScreencastStream) {
+        // ¿Esta oferta responde a un pedido armado de esta sesión? Si no, es tardía
+        // —el pedido se canceló tras un timeout— y se descarta sin abrir el flujo: se
+        // le pide al escritorio que corte, en vez de pintar algo que la persona ya no
+        // espera. El `request_id` recuperado se arrastra a los eventos para que el
+        // front confirme que el flujo es el de SU pedido.
+        let request_id = match self.manager.take_armed(self.session) {
+            Some(request_id) => request_id,
+            None => {
+                let out = self.out.clone();
+                let id = stream.id;
+                tauri::async_runtime::spawn(async move {
+                    let _ = out.send(Message::ScreencastStop { id }).await;
+                });
+                return;
+            }
+        };
+        // En este corte sólo MJPEG: cada marco es un JPEG que la capa Vue pinta en un
+        // `<img>`. Otro códec se informa como no soportado en vez de abrir un flujo
+        // que no se podría mostrar (el enum tiene H264 reservado para más adelante).
+        if stream.codec != ScreencastCodec::Mjpeg {
+            emit_state(
+                &self.app,
+                &stream.id,
+                Some(&request_id),
+                false,
+                Some(format!("códec no soportado: {}", stream.codec.as_str())),
+            );
+            return;
+        }
+        let side_addr = SocketAddr::new(self.peer_ip, stream.payload_port);
+        let app = self.app.clone();
+        let identity = self.identity.clone();
+        let pinned = self.pinned.clone();
+        let id = stream.id.clone();
+        let request_id_task = request_id.clone();
+        let manager = self.manager.clone();
+        // Se lee en una tarea aparte para no bloquear el bucle de sincronización.
+        let handle = tauri::async_runtime::spawn(async move {
+            let outcome =
+                receive_stream(&app, side_addr, &identity, &pinned, &id, &request_id_task).await;
+            // Cierre del flujo: EOF limpio (`Ok`) o un motivo. En los dos casos se
+            // avisa «inactivo» para que la interfaz oculte el display.
+            emit_state(&app, &id, Some(&request_id_task), false, outcome.err());
+            // Y se saca del registro para no dejar el `JoinHandle` muerto. Un abort no
+            // llega acá (cancela la tarea antes de esta línea), así que sólo los
+            // cierres naturales se auto-remueven.
+            manager.finish(&id);
+        });
+        self.manager.register(stream.id, self.session, handle);
+    }
+
+    fn stop(&self, id: &str) {
+        // Lo cortó el escritorio (`ScreencastStop`): se aborta el lector —que no
+        // correrá su cierre— y se avisa «inactivo» acá.
+        self.manager.abort(id);
+        emit_state(&self.app, id, None, false, None);
+    }
+}
+
+/// Abre el side-stream, verifica el pinning y bombea los marcos al webview hasta que
+/// el escritorio cierra el flujo. `Ok` es un cierre limpio (EOF); el error es el
+/// motivo del corte.
+async fn receive_stream(
+    app: &AppHandle,
+    side_addr: SocketAddr,
+    identity: &Identity,
+    pinned: &str,
+    id: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    // Con tope de tiempo, igual que la sesión de control: un escritorio que acepta el
+    // TCP pero no completa el TLS no puede dejar el intento colgado (y con él el
+    // estado `starting` en el webview para siempre).
+    let session = match tokio::time::timeout(CONNECT_TIMEOUT, Session::connect(side_addr, identity))
+        .await
+    {
+        Ok(result) => result.map_err(|e| e.to_string())?,
+        Err(_) => return Err("el escritorio no respondió al abrir la segunda pantalla".to_string()),
+    };
+    // El side-stream tiene que presentar el MISMO certificado fijado al parear: es el
+    // mismo escritorio. Si no, se abandona (igual que en la sesión de control).
+    if evaluate_peer_cert(session.peer_fingerprint(), Some(pinned)) != TrustDecision::Trusted {
+        return Err("el certificado del side-stream no es el del par fijado".to_string());
+    }
+    let (mut read_half, _write_half) = session.split();
+    // `active=true` se emite recién con el PRIMER marco completo, no al conectar: un
+    // escritorio que completa el TLS pero no manda ningún JPEG no deja el overlay en
+    // blanco para siempre. `pump_stream` corta por falta de marcos (tope entre marcos
+    // completos) y el llamador avisa «inactivo»; el stop manual aborta la tarea igual.
+    let mut announced = false;
+    screencast::pump_stream(&mut read_half, |frame| {
+        if !announced {
+            announced = true;
+            emit_state(app, id, Some(request_id), true, None);
+        }
+        emit_frame(app, id, frame);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Emite un marco al webview como data-URL base64. Mejor esfuerzo: un fallo de
+/// emisión no corta el flujo.
+fn emit_frame(app: &AppHandle, id: &str, jpeg: &[u8]) {
+    let data_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    );
+    let _ = app.emit(
+        SECOND_SCREEN_FRAME,
+        ScreencastFramePayload {
+            id: id.to_string(),
+            data_url,
+        },
+    );
+}
+
+/// Emite el cambio de estado de un flujo al webview. `request_id` se incluye cuando
+/// se conoce el pedido que originó el flujo, para que el front correlacione.
+fn emit_state(
+    app: &AppHandle,
+    id: &str,
+    request_id: Option<&str>,
+    active: bool,
+    message: Option<String>,
+) {
+    let _ = app.emit(
+        SECOND_SCREEN_STATE,
+        ScreencastStatePayload {
+            id: id.to_string(),
+            request_id: request_id.map(|r| r.to_string()),
+            active,
+            message,
+        },
+    );
+}
+
+/// Pide una segunda pantalla al escritorio con la geometría del teléfono (la capa
+/// Vue, que conoce el tamaño del display, la pasa). El front genera un `request_id`
+/// para identificar SU pedido: se arma con él antes de mandar el `ScreencastRequest`
+/// por la sesión actual, así la oferta que llegue después se reconoce como respuesta
+/// a este pedido (y una oferta tardía de un pedido cancelado se descarta). El
+/// escritorio contesta con un `ScreencastOffer` que el bucle convierte en un flujo
+/// (eventos [`SECOND_SCREEN_STATE`]/[`SECOND_SCREEN_FRAME`]). Falla si no hay una
+/// sesión activa.
+#[tauri::command]
+async fn second_screen_start(
+    state: State<'_, ChannelState>,
+    request_id: String,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    density: u32,
+) -> Result<(), String> {
+    let (session_id, out) = {
+        let table = state.sessions.lock().map_err(|_| "estado envenenado")?;
+        table.current()
+    }
+    .ok_or("no hay una sesión activa con un escritorio")?;
+    // Armar ANTES de mandar: si la oferta vuelve enseguida, el sumidero ya la
+    // reconoce como respuesta a este pedido.
+    state.screencast.arm(request_id.clone(), session_id);
+    if out
+        .send(Message::ScreencastRequest(ScreencastRequest {
+            width,
+            height,
+            refresh_mhz,
+            density,
+        }))
+        .await
+        .is_err()
+    {
+        // La sesión se cerró entre medio: se desarma para no dejar el pedido colgado.
+        state.screencast.disarm(&request_id);
+        return Err("la sesión se cerró antes de pedir la segunda pantalla".to_string());
+    }
+    Ok(())
+}
+
+/// Corta la segunda pantalla identificada por `id`. El `id` puede ser el id de flujo
+/// de un `active` (corta el flujo abierto) o el `request_id` de un pedido todavía sin
+/// oferta (lo cancela, para que una oferta tardía se descarte al llegar). Aborta el
+/// lector local y desarma el pedido ya, y le avisa al escritorio (mejor esfuerzo) que
+/// deje de transmitir. No espera el eco del escritorio.
+#[tauri::command]
+async fn second_screen_stop(
+    app: AppHandle,
+    state: State<'_, ChannelState>,
+    id: String,
+) -> Result<(), String> {
+    // Cancelar un pedido pendiente con este id (si lo es) y cortar un flujo abierto
+    // con este id (si lo es): se intentan los dos, son no-ops si no aplican.
+    state.screencast.disarm(&id);
+    state.screencast.abort(&id);
+    emit_state(&app, &id, None, false, None);
+    let out = {
+        let table = state.sessions.lock().map_err(|_| "estado envenenado")?;
+        table.current().map(|(_, out)| out)
+    };
+    if let Some(out) = out {
+        // Si `id` era un `request_id`, el escritorio no lo conoce y lo ignora; una
+        // oferta tardía que ya haya salido se descarta al llegar (no está armada) y
+        // ahí se le pide cortar por su id de flujo. Si la sesión ya se cayó, el flujo
+        // igual quedó cortado localmente.
+        let _ = out.send(Message::ScreencastStop { id }).await;
+    }
+    Ok(())
 }
 
 // ── Preferencias ───────────────────────────────────────────────────────────────
@@ -573,6 +1088,100 @@ pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             paired_peers,
             sync_connect,
             clipboard_sync_enabled,
-            set_clipboard_sync_enabled
+            set_clipboard_sync_enabled,
+            second_screen_start,
+            second_screen_stop
         ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un lector que nunca termina solo: sólo sale si lo abortan.
+    fn lector_colgado() -> tauri::async_runtime::JoinHandle<()> {
+        tauri::async_runtime::spawn(std::future::pending::<()>())
+    }
+
+    fn emisor() -> mpsc::Sender<Message> {
+        mpsc::channel::<Message>(1).0
+    }
+
+    #[tokio::test]
+    async fn caerse_una_sesion_no_aborta_el_lector_de_otra_sesion_viva() {
+        let manager = ScreencastManager::default();
+        manager.register("flujo-a".into(), 1, lector_colgado());
+        manager.register("flujo-b".into(), 2, lector_colgado());
+
+        let limpieza = manager.abort_session(1);
+
+        assert_eq!(limpieza.streams, vec!["flujo-a".to_string()]);
+        // El de B sigue registrado y vivo: se puede cortar por su id.
+        assert!(manager.abort("flujo-b"), "el lector de B se perdió");
+        // El de A ya se había sacado del mapa.
+        assert!(!manager.abort("flujo-a"));
+    }
+
+    #[tokio::test]
+    async fn caerse_una_sesion_no_descarta_los_pedidos_armados_de_otra() {
+        let manager = ScreencastManager::default();
+        manager.arm("pedido-a".into(), 1);
+        manager.arm("pedido-b".into(), 2);
+
+        let limpieza = manager.abort_session(1);
+
+        assert_eq!(limpieza.requests, vec!["pedido-a".to_string()]);
+        assert_eq!(manager.take_armed(2), Some("pedido-b".to_string()));
+        assert_eq!(manager.take_armed(1), None);
+    }
+
+    #[tokio::test]
+    async fn los_lectores_de_una_sesion_abortada_quedan_cancelados_y_los_de_otra_no() {
+        let manager = ScreencastManager::default();
+        let (a, b) = (lector_colgado(), lector_colgado());
+        // Se conservan los handles internos para mirar el estado de las tareas.
+        let (tarea_a, tarea_b) = (a.inner().abort_handle(), b.inner().abort_handle());
+        manager.register("flujo-a".into(), 1, a);
+        manager.register("flujo-b".into(), 2, b);
+
+        manager.abort_session(1);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(tarea_a.is_finished(), "el lector de A debía abortarse");
+        assert!(!tarea_b.is_finished(), "el lector de B no debía tocarse");
+        manager.abort("flujo-b");
+    }
+
+    #[test]
+    fn al_caerse_la_sesion_actual_se_elige_otra_viva_como_actual() {
+        let mut tabla = SessionTable::default();
+        tabla.register(1, emisor());
+        tabla.register(2, emisor());
+        assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
+
+        tabla.remove(2);
+
+        assert_eq!(tabla.current().map(|(id, _)| id), Some(1));
+    }
+
+    #[test]
+    fn caerse_una_sesion_que_no_es_la_actual_no_mueve_la_actual() {
+        let mut tabla = SessionTable::default();
+        tabla.register(1, emisor());
+        tabla.register(2, emisor());
+
+        tabla.remove(1);
+
+        assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
+    }
+
+    #[test]
+    fn sin_sesiones_vivas_no_hay_sesion_actual() {
+        let mut tabla = SessionTable::default();
+        assert!(tabla.current().is_none());
+        tabla.register(1, emisor());
+        tabla.remove(1);
+        assert!(tabla.current().is_none());
+    }
 }

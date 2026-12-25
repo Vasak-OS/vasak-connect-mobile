@@ -23,6 +23,7 @@ use vasak_connect_protocol::pure::{
 };
 use vasak_connect_protocol::wire::{encode, Message, PeerInfo};
 
+use super::screencast::{ScreencastSink, ScreencastStream};
 use super::transport::SessionError;
 
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte que
@@ -163,11 +164,19 @@ pub async fn handshake(
 /// mientras estuvo apagado: al reencender sólo se sincroniza lo que se copie de ahí
 /// en más. Un ítem marcado **sensible** por el sistema no se empuja al escritorio
 /// aunque el interruptor esté encendido.
+///
+/// La segunda pantalla va por `screencast`: al llegar un `ScreencastOffer` del
+/// escritorio se abre el flujo ([`ScreencastSink::start`]) y al llegar un
+/// `ScreencastStop` se corta ([`ScreencastSink::stop`]). El bucle no toca la red ni
+/// el webview —eso lo hace el sumidero—, sólo rutea el mensaje entrante al que es su
+/// único dueño. El pedido de segunda pantalla (`ScreencastRequest`) lo inyecta un
+/// comando por el `outgoing` compartido, no el bucle.
 pub async fn run_loop(
     incoming: &mut mpsc::Receiver<Result<Message, SessionError>>,
     outgoing: &mpsc::Sender<Message>,
     clipboard: &impl Clipboard,
     clipboard_enabled: &AtomicBool,
+    screencast: &impl ScreencastSink,
 ) -> Result<(), SyncError> {
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -213,6 +222,16 @@ pub async fn run_loop(
                                 }
                             }
                         }
+                    }
+                    // La segunda pantalla: el escritorio ofrece el flujo (tras el
+                    // `ScreencastRequest` que mandó un comando), o lo corta. Sólo se
+                    // rutea al sumidero, que es quien abre el side-stream y pinta;
+                    // acá siempre es un par pareado (el handshake ya fijó la huella).
+                    Some(Ok(Message::ScreencastOffer { id, payload_port, codec })) => {
+                        screencast.start(ScreencastStream { id, payload_port, codec });
+                    }
+                    Some(Ok(Message::ScreencastStop { id })) => {
+                        screencast.stop(&id);
                     }
                     // Otros mensajes (batería) llegan en PRs siguientes.
                     Some(Ok(_)) => {}
@@ -414,6 +433,7 @@ mod tests {
             &from_run_tx,
             &FakeClipboard::default(),
             &AtomicBool::new(true),
+            &(),
         )
         .await
         .unwrap();
@@ -442,7 +462,7 @@ mod tests {
         let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(8);
         let (from_run_tx, mut from_run_rx) = mpsc::channel::<Message>(8);
         let (resultado, ()) = tokio::join!(
-            run_loop(&mut to_run_rx, &from_run_tx, clip, enabled),
+            run_loop(&mut to_run_rx, &from_run_tx, clip, enabled, &()),
             guion(to_run_tx)
         );
         resultado.unwrap();
@@ -650,6 +670,7 @@ mod tests {
             &from_run_tx,
             &FakeClipboard::default(),
             &AtomicBool::new(false),
+            &(),
         )
         .await
         .unwrap();
@@ -699,5 +720,101 @@ mod tests {
             clip.read().map(|c| c.text).as_deref(),
             Some("del escritorio")
         );
+    }
+
+    /// Sumidero de segunda pantalla de mentira: anota las llamadas en orden.
+    #[derive(Default)]
+    struct RecordingSink {
+        calls: std::sync::Mutex<Vec<String>>,
+        started: std::sync::Mutex<Vec<ScreencastStream>>,
+    }
+
+    impl ScreencastSink for RecordingSink {
+        fn start(&self, stream: ScreencastStream) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("start:{}", stream.id));
+            self.started.lock().unwrap().push(stream);
+        }
+        fn stop(&self, id: &str) {
+            self.calls.lock().unwrap().push(format!("stop:{id}"));
+        }
+    }
+
+    async fn run_with_sink(sink: &RecordingSink, messages: Vec<Message>) {
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(8);
+        let (from_run_tx, _from_run_rx) = mpsc::channel::<Message>(8);
+        for m in messages {
+            to_run_tx.send(Ok(m)).await.unwrap();
+        }
+        drop(to_run_tx);
+        run_loop(
+            &mut to_run_rx,
+            &from_run_tx,
+            &FakeClipboard::default(),
+            &AtomicBool::new(false),
+            sink,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_ofrecimiento_de_segunda_pantalla_abre_el_flujo() {
+        let sink = RecordingSink::default();
+        run_with_sink(
+            &sink,
+            vec![Message::ScreencastOffer {
+                id: "pantalla-1".to_string(),
+                payload_port: 40123,
+                codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+            }],
+        )
+        .await;
+        assert_eq!(
+            *sink.started.lock().unwrap(),
+            vec![ScreencastStream {
+                id: "pantalla-1".to_string(),
+                payload_port: 40123,
+                codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+            }]
+        );
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["start:pantalla-1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_corte_de_segunda_pantalla_cierra_el_flujo_con_su_id() {
+        let sink = RecordingSink::default();
+        run_with_sink(
+            &sink,
+            vec![Message::ScreencastStop {
+                id: "pantalla-1".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["stop:pantalla-1"]);
+        assert!(sink.started.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_oferta_y_el_corte_se_rutean_en_orden_y_otros_mensajes_no_los_tocan() {
+        let sink = RecordingSink::default();
+        run_with_sink(
+            &sink,
+            vec![
+                Message::Pong,
+                Message::ScreencastOffer {
+                    id: "a".to_string(),
+                    payload_port: 1,
+                    codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+                },
+                Message::ScreencastStop {
+                    id: "a".to_string(),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["start:a", "stop:a"]);
     }
 }

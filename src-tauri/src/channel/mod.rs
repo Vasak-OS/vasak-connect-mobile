@@ -17,20 +17,27 @@ mod discovery;
 mod identity;
 mod pairing;
 mod prefs;
+mod screencast;
 mod store;
 mod sync;
 mod transport;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::sync::oneshot;
 use vasak_connect_protocol::wire::PeerInfo;
 
+use commands::{ScreencastManager, SessionTable};
 use discovery::Discovered;
 use identity::Identity;
+
+/// El id de una sesión de sincronización viva. Monótono, lo asigna `sync_connect`
+/// desde [`ChannelState::next_session`]. Marca el emisor publicado y los lectores de
+/// segunda pantalla de cada sesión para poder limpiar sólo los suyos al cortarse.
+pub(crate) type SessionId = u64;
 
 pub use commands::init;
 
@@ -59,6 +66,18 @@ const PAIRING_RESULT: &str = "pairing-result";
 /// no). La interfaz lo muestra como «Conectado».
 const SYNC_STATUS: &str = "sync-status";
 
+/// Un marco de la segunda pantalla, listo para pintar. El cuerpo es
+/// [`commands::ScreencastFramePayload`] (`{ id, data_url }`): `data_url` es un
+/// `data:image/jpeg;base64,…` que la capa Vue pone en el `src` de un `<img>`. Se
+/// emite uno por marco mientras el flujo está vivo.
+const SECOND_SCREEN_FRAME: &str = "second-screen-frame";
+
+/// Cambió el estado de un flujo de segunda pantalla (arrancó, se cortó o falló). El
+/// cuerpo es [`commands::ScreencastStatePayload`] (`{ id, active, message }`): la
+/// capa Vue muestra u oculta la superficie del display y, si `active` es `false` con
+/// un `message`, el motivo del corte.
+const SECOND_SCREEN_STATE: &str = "second-screen-state";
+
 /// Estado del canal, administrado por Tauri. El `Mutex` alcanza: las operaciones
 /// son cortas (tomar el candado, mutar el mapa, soltar) y no hay `.await` adentro.
 pub struct ChannelState {
@@ -70,6 +89,25 @@ pub struct ChannelState {
     /// vivo. Arranca encendido (el comportamiento de siempre) y se siembra desde
     /// las preferencias persistidas al conectar.
     clipboard_enabled: Arc<AtomicBool>,
+    /// Contador monótono de sesiones de sincronización. Cada `sync_connect` toma un
+    /// id único ([`SessionId`]) con el que se marcan su emisor y sus lectores de
+    /// segunda pantalla.
+    next_session: AtomicU64,
+    /// Las sesiones de sincronización vivas y cuál es la actual, para inyectarles
+    /// mensajes salientes (pedir o cortar la segunda pantalla) desde los comandos sin
+    /// que éstos sean dueños del socket. `sync_connect` registra su emisor al conectar
+    /// y lo retira al cortarse. Reemplaza al antiguo slot único de emisor, que al
+    /// caerse CUALQUIER sesión borraba el emisor de otra que seguía conectada; ahora
+    /// una sesión que se cae remueve SÓLO el suyo y, si era la actual, se elige otra
+    /// viva. El `Mutex` alcanza: se clona el emisor con el candado y el `.await` del
+    /// envío va con el clon ya afuera.
+    sessions: Mutex<SessionTable>,
+    /// Los flujos de segunda pantalla activos (los lectores del side-stream).
+    /// Compartido con el sumidero que corre en el bucle de sincronización, para
+    /// poder cortar un flujo desde un comando y abortarlos todos al caerse la
+    /// sesión. Va en un `Arc` a propósito: el mismo registro lo ven el sumidero y
+    /// los comandos.
+    screencast: Arc<ScreencastManager>,
 }
 
 impl Default for ChannelState {
@@ -77,6 +115,9 @@ impl Default for ChannelState {
         ChannelState {
             inner: Mutex::default(),
             clipboard_enabled: Arc::new(AtomicBool::new(true)),
+            next_session: AtomicU64::new(0),
+            sessions: Mutex::new(SessionTable::default()),
+            screencast: Arc::new(ScreencastManager::default()),
         }
     }
 }
@@ -165,10 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn el_movil_habla_el_protocolo_4_que_el_escritorio_acepta() {
+    fn el_movil_habla_el_protocolo_5_que_el_escritorio_acepta() {
         // El HELLO del móvil se arma con `PROTOCOL_VERSION` (commands.rs): con la
-        // 0.9 del crate valía 2 y el daemon 0.12 lo rechazaba.
-        assert_eq!(PROTOCOL_VERSION, 4);
+        // 0.9 del crate valía 2 y el daemon lo rechazaba. La 0.14 subió a la 5 (suma
+        // la segunda pantalla); las dos puntas la negocian en el `Hello`.
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert!(vasak_connect_protocol::pure::protocol_compatible(
             PROTOCOL_VERSION
         ));
