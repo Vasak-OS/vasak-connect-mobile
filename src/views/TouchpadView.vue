@@ -1,0 +1,143 @@
+<script lang="ts" setup>
+/**
+ * La vista de touchpad del KVM: una superficie táctil que mueve el puntero de la
+ * PC pareada. Los gestos los reconoce `TouchpadGestures` (`@/tools/touchpad`) y
+ * cada evento viaja por el comando `send_input` a la sesión viva. Si no hay sesión
+ * con un escritorio, se avisa en vez de fallar en silencio.
+ *
+ * Lo que dibuja sale de `@vasakgroup/vue-libvasak` y de los tokens del esquema de
+ * VasakOS (decisión 8). El teclado queda para un segundo corte.
+ */
+import { invoke } from '@tauri-apps/api/core';
+import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
+import { ActionButton, ThemeIcon } from '@vasakgroup/vue-libvasak';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import { type PointerInput, TouchpadGestures } from '@/tools/touchpad';
+
+const { t } = useI18n();
+
+/** `App.vue` deja esta vista montada con `v-show`; `shown` dice si está visible. */
+const props = defineProps<{ shown?: boolean }>();
+
+/** `true` cuando el último envío falló por no haber sesión con el escritorio. */
+const offline = ref(false);
+/** Cuántos dedos están apoyados: `active` no parpadea al levantar sólo uno de dos. */
+const contacts = ref(0);
+const active = computed(() => contacts.value > 0);
+
+/** Los eventos emitidos en el mismo instante viajan juntos, en un solo comando. */
+let batch: PointerInput[] = [];
+
+/**
+ * Manda los eventos del mismo instante en **un** `send_input`, para que el backend
+ * los encole todos o ninguno: un clic (`press` + `release`) no se parte aunque la
+ * cola esté llena, y no deja el botón apretado en la PC. «No hay conexión» sólo
+ * se muestra ante `no_session`; `dropped` (cola llena) se ignora, porque el
+ * próximo movimiento lo reemplaza.
+ */
+function send(input: PointerInput): void {
+	batch.push(input);
+	if (batch.length > 1) return;
+	queueMicrotask(() => {
+		const events = batch;
+		batch = [];
+		// Si la vista se ocultó entre que se agendó el envío y este flush, no se
+		// manda: un flush tardío no debe mover el puntero de la PC ya fuera del
+		// touchpad.
+		if (props.shown === false) return;
+		invoke('send_input', { events }).then(
+			() => {
+				offline.value = false;
+			},
+			(error: unknown) => {
+				if (error === 'no_session') offline.value = true;
+			}
+		);
+	});
+}
+
+const gestures = new TouchpadGestures({ emit: send });
+
+// `onUnmounted` no corre al cambiar de pestaña (la vista queda montada con
+// `v-show`): al ocultarse se cancela el gesto en curso y se olvidan los
+// contactos, para no arrastrar un dedo «apoyado» a la próxima apertura.
+watch(
+	() => props.shown,
+	(shown) => {
+		if (shown === false) {
+			gestures.cancel();
+			contacts.value = 0;
+		}
+	}
+);
+
+function onDown(e: PointerEvent): void {
+	(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+	contacts.value += 1;
+	gestures.down(e.pointerId, e.clientX, e.clientY);
+}
+function onMove(e: PointerEvent): void {
+	gestures.move(e.pointerId, e.clientX, e.clientY);
+}
+function onUp(e: PointerEvent): void {
+	gestures.up(e.pointerId);
+	contacts.value = Math.max(0, contacts.value - 1);
+}
+function onCancel(): void {
+	gestures.cancel();
+	contacts.value = 0;
+}
+
+/** Los botones físicos del touchpad: clic izquierdo y derecho por separado. */
+function click(button: 'left' | 'right'): void {
+	send({ event: 'pointer_button', button, pressed: true });
+	send({ event: 'pointer_button', button, pressed: false });
+}
+
+onUnmounted(() => gestures.cancel());
+</script>
+
+<template>
+  <section class="flex min-h-0 flex-1 flex-col gap-3 p-4">
+    <output
+      v-if="offline"
+      class="rounded-corner-m bg-ui-surface/70 px-4 py-3 text-center text-sm text-tx-muted">
+      {{ t('touchpad.noConnection') }}
+    </output>
+
+    <div
+      role="application"
+      :aria-label="t('touchpad.surface')"
+      class="flex min-h-48 min-w-0 flex-1 touch-none select-none flex-col items-center justify-center gap-3 rounded-corner-l border border-ui-line p-4 shadow-surface-m transition-colors duration-150 ease-in-out"
+      :class="active ? 'bg-ui-surface' : 'bg-ui-surface/70'"
+      @pointerdown="onDown"
+      @pointermove="onMove"
+      @pointerup="onUp"
+      @pointercancel="onCancel"
+      @contextmenu.prevent>
+      <ThemeIcon
+        name="input-touchpad"
+        type="symbol"
+        :size="40"
+        :fallbacks="['input-mouse', 'input-tablet']"
+        tint
+        class="text-tx-muted" />
+      <p class="text-center text-sm text-tx-muted">{{ t('touchpad.help') }}</p>
+    </div>
+
+    <div class="grid min-w-0 grid-cols-2 gap-3">
+      <ActionButton
+        :label="t('touchpad.leftClick')"
+        variant="secondary"
+        size="lg"
+        full-width
+        @click="click('left')" />
+      <ActionButton
+        :label="t('touchpad.rightClick')"
+        variant="secondary"
+        size="lg"
+        full-width
+        @click="click('right')" />
+    </div>
+  </section>
+</template>

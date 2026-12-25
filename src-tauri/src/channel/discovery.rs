@@ -131,6 +131,7 @@ mod tests {
         assert_eq!(d.peer.device_id, device_id_from_fingerprint(FP));
         assert_eq!(d.peer.name, "Escritorio de Joaco");
         assert_eq!(d.peer.kind, DeviceKind::Desktop);
+        // Lo que anuncia el fixture: la versión actual del protocolo.
         assert_eq!(d.peer.protocol_version, PROTOCOL_VERSION);
         assert_eq!(d.peer.fingerprint, FP);
         assert_eq!(

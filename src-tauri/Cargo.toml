@@ -1,6 +1,6 @@
 [package]
 name = "vasak-connect-mobile"
-version = "0.7.0"
+version = "0.7.1"
 description = "Compañero móvil de VasakOS: vincula el teléfono con el escritorio"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -61,12 +61,7 @@ tauri-plugin-clipboard-manager = "2"
 # el framing, el pinning del certificado, el compromiso y la derivación del SAS, y
 # la máquina de estados del pareo. Las dos puntas corren la MISMA lógica; acá se
 # reúsa, no se reimplementa.
-#
-# La 0.14 sube el protocolo a v5 (segunda pantalla: `ScreencastRequest`/`Offer`/
-# `Stop`, `ScreencastCodec`). Todavía no está publicada; ver el `[patch.crates-io]`
-# del final, que la resuelve contra el worktree local de vasak-connect hasta que se
-# publique.
-vasak-connect-protocol = { version = "0.14", default-features = false }
+vasak-connect-protocol = { version = "0.15", default-features = false }
 
 # Descubrimiento de escritorios por mDNS (el daemon anuncia `_vasakconnect._tcp`).
 # El parseo del registro TXT a `PeerInfo` lo hace `pure::parse_peer_txt`.
