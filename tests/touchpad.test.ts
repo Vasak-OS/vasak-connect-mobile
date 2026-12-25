@@ -318,6 +318,18 @@ describe('touchpad: cambio de cantidad de dedos', () => {
 		]);
 	});
 
+	test('al levantar un tercer dedo quedando dos se mantiene el scroll', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.down(2, 50, 0);
+		t.gestos.down(3, 100, 0);
+		t.gestos.up(3);
+		// Quedan dos dedos: sigue siendo scroll, no movimiento de puntero.
+		t.gestos.move(1, 0, SCROLL_PX_PER_STEP * 2);
+		t.gestos.move(2, 50, SCROLL_PX_PER_STEP * 2);
+		t.gestos.flush();
+		expect(t.eventos).toEqual([{ event: 'pointer_scroll', dx: 0, dy: -2 }]);
+	});
+
 	test('al apoyar el segundo dedo no se arrastra el movimiento del primero', () => {
 		t.gestos.down(1, 0, 0);
 		t.gestos.move(1, 0.3, 0); // fracción sin emitir

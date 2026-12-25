@@ -79,12 +79,11 @@ onUnmounted(() => gestures.cancel());
 
 <template>
   <section class="flex min-h-0 flex-1 flex-col gap-3 p-4">
-    <p
+    <output
       v-if="offline"
-      role="status"
       class="rounded-corner-m bg-ui-surface/70 px-4 py-3 text-center text-sm text-tx-muted">
       {{ t('touchpad.noConnection') }}
-    </p>
+    </output>
 
     <div
       role="application"

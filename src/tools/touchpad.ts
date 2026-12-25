@@ -125,11 +125,13 @@ export class TouchpadGestures {
 	up(id: number): void {
 		if (!this.contacts.delete(id)) return;
 		if (this.contacts.size > 0) {
-			// Quedó otro dedo apoyado: no continúa como movimiento (evita el salto).
+			// Quedó al menos otro dedo: se corta lo pendiente para no arrastrar un
+			// salto, y el modo se recalcula como en `down` —dos o más dedos siguen
+			// en scroll; con uno solo pasa a movimiento—, no se fuerza a movimiento.
 			this.flush();
 			this.pendingX = 0;
 			this.pendingY = 0;
-			this.mode = 'motion';
+			this.mode = this.contacts.size >= 2 ? 'scroll' : 'motion';
 			return;
 		}
 		this.flush();
