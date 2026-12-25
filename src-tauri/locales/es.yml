@@ -52,3 +52,5 @@ segundaPantalla:
   cortar: Cortar
   error: No se pudo mantener la segunda pantalla.
   sinRespuesta: El escritorio no respondió. Revisá que esté encendido y que la función esté disponible.
+  errorSetup: No se pudo escuchar a la segunda pantalla.
+  reintentar: Reintentar

@@ -23,16 +23,21 @@ mod sync;
 mod transport;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use tokio::sync::{mpsc, oneshot};
-use vasak_connect_protocol::wire::{Message, PeerInfo};
+use tokio::sync::oneshot;
+use vasak_connect_protocol::wire::PeerInfo;
 
-use commands::ScreencastManager;
+use commands::{ScreencastManager, SessionTable};
 use discovery::Discovered;
 use identity::Identity;
+
+/// El id de una sesión de sincronización viva. Monótono, lo asigna `sync_connect`
+/// desde [`ChannelState::next_session`]. Marca el emisor publicado y los lectores de
+/// segunda pantalla de cada sesión para poder limpiar sólo los suyos al cortarse.
+pub(crate) type SessionId = u64;
 
 pub use commands::init;
 
@@ -84,13 +89,19 @@ pub struct ChannelState {
     /// vivo. Arranca encendido (el comportamiento de siempre) y se siembra desde
     /// las preferencias persistidas al conectar.
     clipboard_enabled: Arc<AtomicBool>,
-    /// El emisor de la sesión de sincronización activa, para inyectarle mensajes
-    /// salientes (pedir o cortar la segunda pantalla) desde los comandos sin que
-    /// éstos sean dueños del socket. Es un clon del `out_tx` de la sesión; `Some`
-    /// sólo mientras hay una sesión viva (`sync_connect` lo pone al conectar y lo
-    /// saca al cortarse). El `Mutex` alcanza: se clona el emisor con el candado y el
-    /// `.await` del envío va con el clon ya afuera.
-    session_out: Mutex<Option<mpsc::Sender<Message>>>,
+    /// Contador monótono de sesiones de sincronización. Cada `sync_connect` toma un
+    /// id único ([`SessionId`]) con el que se marcan su emisor y sus lectores de
+    /// segunda pantalla.
+    next_session: AtomicU64,
+    /// Las sesiones de sincronización vivas y cuál es la actual, para inyectarles
+    /// mensajes salientes (pedir o cortar la segunda pantalla) desde los comandos sin
+    /// que éstos sean dueños del socket. `sync_connect` registra su emisor al conectar
+    /// y lo retira al cortarse. Reemplaza al antiguo slot único de emisor, que al
+    /// caerse CUALQUIER sesión borraba el emisor de otra que seguía conectada; ahora
+    /// una sesión que se cae remueve SÓLO el suyo y, si era la actual, se elige otra
+    /// viva. El `Mutex` alcanza: se clona el emisor con el candado y el `.await` del
+    /// envío va con el clon ya afuera.
+    sessions: Mutex<SessionTable>,
     /// Los flujos de segunda pantalla activos (los lectores del side-stream).
     /// Compartido con el sumidero que corre en el bucle de sincronización, para
     /// poder cortar un flujo desde un comando y abortarlos todos al caerse la
@@ -104,7 +115,8 @@ impl Default for ChannelState {
         ChannelState {
             inner: Mutex::default(),
             clipboard_enabled: Arc::new(AtomicBool::new(true)),
-            session_out: Mutex::new(None),
+            next_session: AtomicU64::new(0),
+            sessions: Mutex::new(SessionTable::default()),
             screencast: Arc::new(ScreencastManager::default()),
         }
     }

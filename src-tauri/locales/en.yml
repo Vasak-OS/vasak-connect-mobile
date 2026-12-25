@@ -43,3 +43,5 @@ segundaPantalla:
   cortar: Stop
   error: The second screen could not be kept.
   sinRespuesta: The desktop did not answer. Check that it is on and that the feature is available.
+  errorSetup: Could not listen for second screen events.
+  reintentar: Retry

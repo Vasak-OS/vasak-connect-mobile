@@ -18,6 +18,8 @@
 //! leer, emitir el evento) vive en `commands.rs`, la capa que la puerta de cobertura
 //! excluye.
 
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncReadExt};
 use vasak_connect_protocol::wire::ScreencastCodec;
 
@@ -34,6 +36,15 @@ pub const MAX_SCREENCAST_FRAME: usize = 16 * 1024 * 1024;
 /// Cuánto se lee del socket de una. No cambia la semántica —la despaquetización
 /// reensambla marcos partidos entre lecturas—, sólo cuántas llamadas al socket.
 const READ_CHUNK: usize = 64 * 1024;
+
+/// Cuánto se espera, como mucho, cada marco COMPLETO antes de dar el flujo por
+/// muerto. Acota el primer marco (un escritorio que completa el TLS pero no manda
+/// ningún JPEG no deja el overlay en blanco para siempre) y también los siguientes
+/// (un escritorio que deja de emitir no congela el último cuadro indefinidamente). El
+/// escritorio transmite MJPEG a la cadencia pedida (decenas de marcos por segundo),
+/// así que un hueco de este orden sólo pasa si el flujo murió; el plazo se reinicia
+/// con cada marco completo. Al vencer, `pump_stream` corta con [`ScreencastError::Timeout`].
+const FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Por qué no se pudo despaquetizar el flujo. Todo es dato de red: la respuesta es
 /// cortar el flujo, nunca entrar en pánico.
@@ -188,6 +199,9 @@ impl ScreencastSink for () {
 pub enum ScreencastError {
     Io(std::io::Error),
     Depacketize(DepacketizeError),
+    /// No llegó un marco completo dentro de [`FRAME_DEADLINE`]: el escritorio no
+    /// manda video (nunca empezó, o dejó de hacerlo). Se corta el flujo.
+    Timeout,
 }
 
 impl std::fmt::Display for ScreencastError {
@@ -195,6 +209,11 @@ impl std::fmt::Display for ScreencastError {
         match self {
             ScreencastError::Io(err) => write!(f, "{err}"),
             ScreencastError::Depacketize(err) => write!(f, "{err}"),
+            ScreencastError::Timeout => write!(
+                f,
+                "el escritorio no mandó un marco de video a tiempo ({} s)",
+                FRAME_DEADLINE.as_secs()
+            ),
         }
     }
 }
@@ -217,16 +236,53 @@ where
     let mut depacketizer = FrameDepacketizer::new();
     let mut chunk = vec![0u8; READ_CHUNK];
     loop {
-        let read = reader.read(&mut chunk).await.map_err(ScreencastError::Io)?;
-        if read == 0 {
+        // Cada marco completo tiene un plazo acotado: una lectura que no completa
+        // ninguno sigue dentro del mismo plazo, y el plazo se reinicia recién al
+        // entregar un marco. Así un escritorio que completa el TLS pero no manda video
+        // (ni el primer marco ni los siguientes) no bloquea para siempre.
+        let batch = match tokio::time::timeout(
+            FRAME_DEADLINE,
+            next_frames(reader, &mut depacketizer, &mut chunk),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(ScreencastError::Timeout),
+        };
+        match batch {
             // EOF: el escritorio cerró el flujo. Cierre limpio.
-            return Ok(());
+            None => return Ok(()),
+            Some(frames) => {
+                for frame in frames {
+                    on_frame(&frame);
+                }
+            }
+        }
+    }
+}
+
+/// Lee del socket hasta completar al menos un marco (los devuelve en `Some`) o hasta
+/// EOF (`None`). Una lectura que todavía no completa ningún marco no termina la
+/// espera: se sigue leyendo, para que el plazo de [`pump_stream`] mida el tiempo
+/// hasta el próximo marco COMPLETO, no entre lecturas sueltas.
+async fn next_frames<R>(
+    reader: &mut R,
+    depacketizer: &mut FrameDepacketizer,
+    chunk: &mut [u8],
+) -> Result<Option<Vec<Vec<u8>>>, ScreencastError>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let read = reader.read(chunk).await.map_err(ScreencastError::Io)?;
+        if read == 0 {
+            return Ok(None);
         }
         let frames = depacketizer
             .push(&chunk[..read])
             .map_err(ScreencastError::Depacketize)?;
-        for frame in frames {
-            on_frame(&frame);
+        if !frames.is_empty() {
+            return Ok(Some(frames));
         }
     }
 }
@@ -507,5 +563,28 @@ mod tests {
         }
         let res = pump_stream(&mut Roto, |_| {}).await;
         assert!(matches!(res, Err(ScreencastError::Io(_))), "{res:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_lector_que_conecta_y_no_manda_nada_termina_en_timeout_al_vencer_el_plazo() {
+        // El extremo escritor queda vivo: no hay EOF ni datos, sólo silencio. Con el
+        // reloj pausado el plazo corre en tiempo virtual, sin colgar la suite 10 s.
+        let (_tx, mut rx) = tokio::io::duplex(64);
+        let inicio = tokio::time::Instant::now();
+        let mut marcos = 0;
+        let res = pump_stream(&mut rx, |_| marcos += 1).await;
+        assert!(matches!(res, Err(ScreencastError::Timeout)), "{res:?}");
+        assert_eq!(marcos, 0);
+        assert_eq!(inicio.elapsed(), FRAME_DEADLINE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_marco_a_medias_no_reinicia_el_plazo_y_termina_en_timeout() {
+        // Llega la cabecera de un marco de 100 bytes y nada más: sin marco completo
+        // el plazo no se reinicia.
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(&100u32.to_be_bytes()).await.unwrap();
+        let res = pump_stream(&mut rx, |_| {}).await;
+        assert!(matches!(res, Err(ScreencastError::Timeout)), "{res:?}");
     }
 }
