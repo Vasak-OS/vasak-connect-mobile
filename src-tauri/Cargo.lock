@@ -4891,6 +4891,8 @@ dependencies = [
 [[package]]
 name = "vasak-connect-protocol"
 version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e639daf6c7545c4404fafff807a387cf81415a240efe6c86d5ad8789c90b167"
 dependencies = [
  "hex",
  "hkdf",
