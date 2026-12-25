@@ -26,8 +26,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use tokio::sync::oneshot;
-use vasak_connect_protocol::wire::PeerInfo;
+use tokio::sync::{mpsc, oneshot};
+use vasak_connect_protocol::wire::{InputEvent, Message, PeerInfo};
 
 use discovery::Discovered;
 use identity::Identity;
@@ -100,6 +100,11 @@ struct Inner {
     /// El canal por el que `pair_confirm` le pasa la decisión de la persona al
     /// pareo en curso. `Some` sólo mientras hay un pareo esperando confirmación.
     pending_confirm: Option<oneshot::Sender<bool>>,
+    /// La cola de salida de la sesión de sincronización viva, para que `send_input`
+    /// (el touchpad) mande `Message::Input` por el mismo canal pareado. `Some` sólo
+    /// mientras hay una sesión establecida: `sync_connect` la publica tras el
+    /// handshake y la retira al cortarse.
+    session_out: Option<mpsc::Sender<Message>>,
 }
 
 impl Inner {
@@ -116,6 +121,62 @@ impl Inner {
         let before = self.peers.len();
         self.peers.retain(|_, d| d.fullname != fullname);
         self.peers.len() != before
+    }
+}
+
+/// Por qué un evento de entrada no salió hacia el escritorio.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InputError {
+    /// No hay sesión establecida con un escritorio.
+    NoSession,
+    /// La cola de la sesión está llena o la sesión se cerró.
+    Dropped,
+}
+
+impl InputError {
+    /// El código estable que ve la interfaz (`no_session` o `dropped`): no depende
+    /// del idioma del mensaje, así la vista distingue «sin conexión» de «cola llena».
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            InputError::NoSession => "no_session",
+            InputError::Dropped => "dropped",
+        }
+    }
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputError::NoSession => f.write_str("no hay una sesión con el escritorio"),
+            InputError::Dropped => f.write_str("la sesión no aceptó el evento"),
+        }
+    }
+}
+
+impl Inner {
+    /// Encola un lote de eventos de entrada en la sesión viva **sin esperar**: un
+    /// motion que llega tarde no sirve, así que con la cola llena se descarta en
+    /// vez de bloquear el gesto o acumular latencia. El lote es **todo o nada**: se
+    /// reserva lugar para todos antes de mandar el primero, de modo que un par
+    /// `press`/`release` nunca se parte (un botón que quedara apretado en la PC).
+    fn push_inputs(&self, events: Vec<InputEvent>) -> Result<(), InputError> {
+        let tx = self.session_out.as_ref().ok_or(InputError::NoSession)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let permits = tx
+            .try_reserve_many(events.len())
+            .map_err(|_| InputError::Dropped)?;
+        for (permit, event) in permits.zip(events) {
+            permit.send(Message::Input(event));
+        }
+        Ok(())
+    }
+
+    /// Retira la cola de la sesión **sólo si es la `mine`**: una sesión que termina
+    /// no borra la de otra más nueva que ya la reemplazó.
+    fn retire_session_out(&mut self, mine: &mpsc::Sender<Message>) {
+        self.session_out.take_if(|s| s.same_channel(mine));
     }
 }
 
@@ -165,10 +226,10 @@ mod tests {
     }
 
     #[test]
-    fn el_movil_habla_el_protocolo_4_que_el_escritorio_acepta() {
+    fn el_movil_habla_el_protocolo_5_que_el_escritorio_acepta() {
         // El HELLO del móvil se arma con `PROTOCOL_VERSION` (commands.rs): con la
         // 0.9 del crate valía 2 y el daemon 0.12 lo rechazaba.
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert!(vasak_connect_protocol::pure::protocol_compatible(
             PROTOCOL_VERSION
         ));
@@ -232,5 +293,121 @@ mod tests {
         // `SearchStarted` no toca la lista de descubiertos.
         let cambio = apply_event(&mut inner, ServiceEvent::SearchStarted("x".into()));
         assert!(!cambio);
+    }
+
+    // ── push_inputs (touchpad) ──────────────────────────────────────────────
+
+    fn motion(dx: i32) -> InputEvent {
+        InputEvent::PointerMotion { dx, dy: 0 }
+    }
+
+    #[test]
+    fn sin_sesion_el_evento_de_entrada_da_error() {
+        let inner = Inner::default();
+        assert_eq!(
+            inner.push_inputs(vec![motion(1)]),
+            Err(InputError::NoSession)
+        );
+    }
+
+    #[test]
+    fn con_sesion_el_evento_se_encola_como_mensaje_input() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx);
+        inner.push_inputs(vec![motion(7)]).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Message::Input(motion(7)));
+    }
+
+    #[test]
+    fn con_la_cola_llena_el_evento_se_descarta_sin_bloquear() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx);
+        inner.push_inputs(vec![motion(1)]).unwrap();
+        // Sin `await`: si bloqueara, la prueba se colgaría en vez de devolver.
+        assert_eq!(inner.push_inputs(vec![motion(2)]), Err(InputError::Dropped));
+        // Lo encolado antes sigue ahí, intacto, y lo descartado no entró.
+        assert_eq!(rx.try_recv().unwrap(), Message::Input(motion(1)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn con_la_sesion_cerrada_el_evento_se_descarta() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx);
+        drop(rx);
+        assert_eq!(inner.push_inputs(vec![motion(1)]), Err(InputError::Dropped));
+    }
+
+    #[test]
+    fn un_lote_que_no_entra_no_encola_nada() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx);
+        // Hay lugar para uno solo: el lote de dos se descarta entero, no a medias.
+        assert_eq!(
+            inner.push_inputs(vec![motion(1), motion(2)]),
+            Err(InputError::Dropped)
+        );
+        assert!(rx.try_recv().is_err());
+        // Y el lugar no quedó reservado: un evento suelto sigue entrando.
+        inner.push_inputs(vec![motion(3)]).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Message::Input(motion(3)));
+    }
+
+    #[test]
+    fn un_lote_con_lugar_entra_entero_y_en_orden() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx);
+        inner.push_inputs(vec![motion(1), motion(2)]).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Message::Input(motion(1)));
+        assert_eq!(rx.try_recv().unwrap(), Message::Input(motion(2)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn retirar_una_cola_vieja_no_borra_la_de_la_sesion_nueva() {
+        let (vieja, _rx_vieja) = mpsc::channel(1);
+        let (nueva, mut rx_nueva) = mpsc::channel(1);
+        let mut inner = Inner::default();
+        inner.session_out = Some(nueva.clone());
+        // La sesión vieja termina tarde, cuando la nueva ya publicó la suya.
+        inner.retire_session_out(&vieja);
+        inner.push_inputs(vec![motion(5)]).unwrap();
+        assert_eq!(rx_nueva.try_recv().unwrap(), Message::Input(motion(5)));
+    }
+
+    #[test]
+    fn retirar_la_cola_propia_deja_la_sesion_sin_destino() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut inner = Inner::default();
+        inner.session_out = Some(tx.clone());
+        inner.retire_session_out(&tx);
+        assert!(inner.session_out.is_none());
+        assert_eq!(
+            inner.push_inputs(vec![motion(1)]),
+            Err(InputError::NoSession)
+        );
+    }
+
+    #[test]
+    fn el_codigo_del_error_distingue_sin_sesion_de_cola_llena() {
+        assert_eq!(InputError::NoSession.code(), "no_session");
+        assert_eq!(InputError::Dropped.code(), "dropped");
+    }
+
+    #[test]
+    fn los_errores_de_entrada_se_explican_en_castellano() {
+        assert_eq!(
+            InputError::NoSession.to_string(),
+            "no hay una sesión con el escritorio"
+        );
+        assert_eq!(
+            InputError::Dropped.to_string(),
+            "la sesión no aceptó el evento"
+        );
     }
 }

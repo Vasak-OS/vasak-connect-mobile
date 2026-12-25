@@ -222,7 +222,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main class="flex min-h-dvh flex-col items-center gap-6 bg-ui-bg p-6">
+  <main class="flex min-h-0 flex-1 flex-col items-center gap-6 bg-ui-bg p-6">
     <section
       class="mt-6 flex w-full max-w-sm flex-col items-center gap-5 rounded-corner-l bg-ui-surface/70 p-6 shadow-surface-l">
       <EmptyState

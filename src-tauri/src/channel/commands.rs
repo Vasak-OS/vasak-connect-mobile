@@ -17,7 +17,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
-use vasak_connect_protocol::wire::{DeviceKind, Message, PeerInfo, PROTOCOL_VERSION, SERVICE_TYPE};
+use vasak_connect_protocol::wire::{
+    DeviceKind, InputEvent, Message, PeerInfo, PointerButton, PROTOCOL_VERSION, SERVICE_TYPE,
+};
 
 use super::identity::{self, Identity};
 use super::prefs;
@@ -265,6 +267,27 @@ impl Drop for AbortWorkers {
     }
 }
 
+/// Retira la cola de salida de la sesión (`session_out`) al soltarse, y **sólo si
+/// sigue siendo la propia**: así una sesión que termina no deja al touchpad sin
+/// destino cuando otra más nueva ya publicó la suya. Al ser un `Drop`, también
+/// corre si la tarea se cancela.
+struct SessionOutGuard<'a> {
+    state: &'a ChannelState,
+    mine: mpsc::Sender<Message>,
+}
+
+impl Drop for SessionOutGuard<'_> {
+    fn drop(&mut self) {
+        // Un candado envenenado no impide retirar la cola: se recupera el valor.
+        let mut inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.retire_session_out(&self.mine);
+    }
+}
+
 /// Abre el TLS, parte la sesión en una tarea lectora y una escritora, y corre el
 /// pareo sobre los canales que las conectan.
 async fn pair_session(
@@ -480,6 +503,19 @@ async fn sync_connect(
         .await
         .map_err(|e| e.to_string())?;
 
+    // Con la sesión establecida, el touchpad (`send_input`) puede mandar por esta cola.
+    // El guard la retira al volver —termine, falle o se cancele la tarea—, y sólo si
+    // sigue siendo la de esta sesión.
+    state
+        .inner
+        .lock()
+        .map_err(|_| "estado envenenado")?
+        .session_out = Some(out_tx.clone());
+    let _session_out = SessionOutGuard {
+        state: &state,
+        mine: out_tx.clone(),
+    };
+
     // Recién con la sesión establecida se avisa «conectado».
     let _ = app.emit(
         SYNC_STATUS,
@@ -504,6 +540,59 @@ async fn sync_connect(
         },
     );
     result.map_err(|e| e.to_string())
+}
+
+// ── Control del puntero (touchpad) ───────────────────────────────────────────
+
+/// Un evento de puntero del touchpad, tal como lo manda la interfaz. Es un subconjunto
+/// del contrato `InputEvent`: el teclado queda para un segundo corte, así que no se
+/// puede mandar por acá.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum PointerInput {
+    PointerMotion {
+        dx: i32,
+        dy: i32,
+    },
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    PointerScroll {
+        dx: i32,
+        dy: i32,
+    },
+}
+
+impl From<PointerInput> for InputEvent {
+    fn from(p: PointerInput) -> Self {
+        match p {
+            PointerInput::PointerMotion { dx, dy } => InputEvent::PointerMotion { dx, dy },
+            PointerInput::PointerButton { button, pressed } => {
+                InputEvent::PointerButton { button, pressed }
+            }
+            PointerInput::PointerScroll { dx, dy } => InputEvent::PointerScroll { dx, dy },
+        }
+    }
+}
+
+/// Manda un lote de eventos de puntero al escritorio por la sesión pareada viva. El
+/// lote entra entero o no entra (un clic no se parte). Falla con un código estable:
+/// `no_session` si no hay sesión (la interfaz avisa «sin conexión») o `dropped` si
+/// la cola está llena (se descarta sin esperar y la interfaz lo ignora).
+#[tauri::command]
+fn send_input(state: State<'_, ChannelState>, events: Vec<PointerInput>) -> Result<(), String> {
+    send_input_batch(&state, events)
+}
+
+/// El cuerpo de `send_input`, sin el envoltorio de Tauri para poder probarlo.
+fn send_input_batch(state: &ChannelState, events: Vec<PointerInput>) -> Result<(), String> {
+    state
+        .inner
+        .lock()
+        .map_err(|_| "estado envenenado".to_string())?
+        .push_inputs(events.into_iter().map(InputEvent::from).collect())
+        .map_err(|e| e.code().to_string())
 }
 
 // ── Preferencias ───────────────────────────────────────────────────────────────
@@ -573,6 +662,97 @@ pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             paired_peers,
             sync_connect,
             clipboard_sync_enabled,
-            set_clipboard_sync_enabled
+            set_clipboard_sync_enabled,
+            send_input
         ])
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    fn parse(json: &str) -> PointerInput {
+        serde_json::from_str(json).expect("el JSON de la interfaz debería parsear")
+    }
+
+    #[test]
+    fn el_movimiento_de_la_interfaz_se_convierte_en_pointer_motion() {
+        let e: InputEvent = parse(r#"{"event":"pointer_motion","dx":3,"dy":-4}"#).into();
+        assert_eq!(e, InputEvent::PointerMotion { dx: 3, dy: -4 });
+    }
+
+    #[test]
+    fn el_boton_de_la_interfaz_se_convierte_en_pointer_button() {
+        let e: InputEvent =
+            parse(r#"{"event":"pointer_button","button":"right","pressed":true}"#).into();
+        assert_eq!(
+            e,
+            InputEvent::PointerButton {
+                button: PointerButton::Right,
+                pressed: true
+            }
+        );
+    }
+
+    #[test]
+    fn el_scroll_de_la_interfaz_se_convierte_en_pointer_scroll() {
+        let e: InputEvent = parse(r#"{"event":"pointer_scroll","dx":0,"dy":-2}"#).into();
+        assert_eq!(e, InputEvent::PointerScroll { dx: 0, dy: -2 });
+    }
+
+    #[test]
+    fn la_interfaz_no_puede_mandar_teclado_por_el_touchpad() {
+        let r = serde_json::from_str::<PointerInput>(r#"{"event":"key","code":30,"pressed":true}"#);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn un_evento_sin_etiqueta_o_con_boton_desconocido_se_rechaza() {
+        assert!(serde_json::from_str::<PointerInput>(r#"{"dx":1,"dy":1}"#).is_err());
+        assert!(serde_json::from_str::<PointerInput>(
+            r#"{"event":"pointer_button","button":"laser","pressed":true}"#
+        )
+        .is_err());
+    }
+
+    fn mov(dx: i32) -> PointerInput {
+        PointerInput::PointerMotion { dx, dy: 0 }
+    }
+
+    #[test]
+    fn sin_sesion_el_envio_falla_con_el_codigo_no_session() {
+        let state = ChannelState::default();
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
+    fn con_la_cola_llena_el_envio_falla_con_el_codigo_dropped() {
+        let state = ChannelState::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        state.inner.lock().unwrap().session_out = Some(tx);
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1), mov(2)]),
+            Err("dropped".to_string())
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn con_sesion_el_lote_llega_convertido_y_en_orden() {
+        let state = ChannelState::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        state.inner.lock().unwrap().session_out = Some(tx);
+        send_input_batch(&state, vec![mov(1), mov(2)]).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 1, dy: 0 })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 2, dy: 0 })
+        );
+    }
 }
