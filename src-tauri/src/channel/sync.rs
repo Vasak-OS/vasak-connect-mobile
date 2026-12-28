@@ -389,6 +389,57 @@ mod tests {
         }
     }
 
+    fn escritorio(fingerprint: &str, capabilities: &[Capability]) -> PeerInfo {
+        PeerInfo {
+            kind: DeviceKind::Desktop,
+            capabilities: capabilities.iter().copied().collect(),
+            ..info(fingerprint)
+        }
+    }
+
+    #[test]
+    fn un_escritorio_que_anuncia_input_soporta_kvm() {
+        assert!(desktop_supports_kvm(&escritorio(
+            "DE:SK",
+            &[Capability::Input]
+        )));
+    }
+
+    #[test]
+    fn un_escritorio_sin_input_no_soporta_kvm() {
+        assert!(!desktop_supports_kvm(&escritorio("DE:SK", &[])));
+    }
+
+    #[tokio::test]
+    async fn el_handshake_informa_que_el_escritorio_soporta_kvm_si_anuncia_input() {
+        let fp = "DE:SK";
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
+        let (from_run_tx, _from) = mpsc::channel::<Message>(4);
+        to_run_tx
+            .send(Ok(Message::Hello(escritorio(fp, &[Capability::Input]))))
+            .await
+            .unwrap();
+        let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
+            .await
+            .unwrap();
+        assert!(kvm);
+    }
+
+    #[tokio::test]
+    async fn el_handshake_informa_que_el_escritorio_no_soporta_kvm_sin_input() {
+        let fp = "DE:SK";
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
+        let (from_run_tx, _from) = mpsc::channel::<Message>(4);
+        to_run_tx
+            .send(Ok(Message::Hello(escritorio(fp, &[]))))
+            .await
+            .unwrap();
+        let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
+            .await
+            .unwrap();
+        assert!(!kvm);
+    }
+
     #[tokio::test]
     async fn una_huella_que_no_es_la_fijada_no_sincroniza() {
         let (_to, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);

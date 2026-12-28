@@ -126,3 +126,67 @@ describe('la vista del touchpad al ocultarse', () => {
 		wrapper.unmount();
 	});
 });
+
+describe('el touchpad sólo se ofrece con sesión y un escritorio con KVM', () => {
+	const emitir = (payload: Record<string, unknown>) => {
+		for (const o of oyentes) o({ payload });
+	};
+	const montarSinEstado = async (): Promise<VueWrapper> => {
+		const wrapper = mount(TouchpadView, { props: { shown: true } });
+		await flushPromises();
+		return wrapper;
+	};
+
+	test('un escritorio sin KVM muestra «no disponible» y no ofrece superficie ni clics', async () => {
+		const wrapper = await montarSinEstado();
+		emitir({ device_id: 'pc', connected: true, kvm_available: false });
+		await flushPromises();
+		expect(wrapper.find('[role="application"]').exists()).toBe(false);
+		expect(wrapper.findAll('button')).toHaveLength(0);
+		expect(wrapper.text()).toContain('touchpad.unavailableTitle');
+		wrapper.unmount();
+	});
+
+	test('sin sesión no se ofrece el touchpad', async () => {
+		const wrapper = await montarSinEstado();
+		expect(wrapper.find('[role="application"]').exists()).toBe(false);
+		expect(wrapper.findAll('button')).toHaveLength(0);
+		expect(wrapper.text()).toContain('touchpad.noSessionTitle');
+		wrapper.unmount();
+	});
+
+	test('al desconectarse la sesión se oculta el touchpad', async () => {
+		const wrapper = await montar(true);
+		expect(wrapper.find('[role="application"]').exists()).toBe(true);
+		emitir({ device_id: 'pc', connected: false });
+		await flushPromises();
+		expect(wrapper.find('[role="application"]').exists()).toBe(false);
+		expect(wrapper.findAll('button')).toHaveLength(0);
+		wrapper.unmount();
+	});
+
+	test('con dos sesiones, una con KVM y otra sin, se ofrece el touchpad', async () => {
+		const wrapper = await montarSinEstado();
+		emitir({ device_id: 'sin', connected: true, kvm_available: false });
+		emitir({ device_id: 'con', connected: true, kvm_available: true });
+		await flushPromises();
+		expect(wrapper.find('[role="application"]').exists()).toBe(true);
+		wrapper.unmount();
+	});
+
+	test('si el escritorio pierde el KVM con un dedo apoyado se cancela el gesto', async () => {
+		const wrapper = await montar(true);
+		await wrapper.find('[role="application"]').trigger('pointerdown', { pointerId: 1 });
+		invocaciones.length = 0;
+
+		emitir({ device_id: 'pc', connected: true, kvm_available: false });
+		await flushPromises();
+		expect(wrapper.find('[role="application"]').exists()).toBe(false);
+
+		// Vuelve el KVM: la superficie arranca sin el dedo viejo apoyado.
+		emitir({ device_id: 'pc', connected: true, kvm_available: true });
+		await flushPromises();
+		expect(wrapper.find('[role="application"]').classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+});
