@@ -595,6 +595,10 @@ async fn sync_connect(
 /// Un evento de puntero del touchpad, tal como lo manda la interfaz. Es un subconjunto
 /// del contrato `InputEvent`: el teclado queda para un segundo corte, así que no se
 /// puede mandar por acá.
+// Los nombres de variante comparten el prefijo `Pointer` a propósito: espejan los tags
+// serde `pointer_*` del contrato con la interfaz. Sacarles el prefijo rompería ese
+// contrato, así que se silencia el lint que lo propondría.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum PointerInput {
