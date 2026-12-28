@@ -1309,6 +1309,44 @@ mod pointer_tests {
     }
 
     #[test]
+    fn si_el_canal_de_la_actual_se_cerro_el_touchpad_va_por_la_viva() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, tx_a);
+            tabla.register(2, tx_b); // B, la más reciente, es la actual.
+        }
+        // El writer de B salió pero su `remove` todavía no corrió: la tabla la sigue
+        // teniendo como actual con el emisor ya cerrado.
+        drop(rx_b);
+        send_input_batch(&state, vec![mov(7)]).unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 7, dy: 0 })
+        );
+    }
+
+    #[test]
+    fn si_todos_los_canales_se_cerraron_el_touchpad_da_no_session() {
+        let state = ChannelState::default();
+        let (tx_a, rx_a) = mpsc::channel(4);
+        let (tx_b, rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, tx_a);
+            tabla.register(2, tx_b);
+        }
+        drop(rx_a);
+        drop(rx_b);
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
     fn el_touchpad_manda_a_la_sesion_mas_reciente() {
         let state = ChannelState::default();
         let (tx_a, mut rx_a) = mpsc::channel(4);
