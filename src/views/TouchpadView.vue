@@ -9,15 +9,51 @@
  * VasakOS (decisión 8). El teclado queda para un segundo corte.
  */
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { ActionButton, ThemeIcon } from '@vasakgroup/vue-libvasak';
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { ActionButton, EmptyState, ThemeIcon } from '@vasakgroup/vue-libvasak';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { type PointerInput, TouchpadGestures } from '@/tools/touchpad';
 
 const { t } = useI18n();
 
 /** `App.vue` deja esta vista montada con `v-show`; `shown` dice si está visible. */
 const props = defineProps<{ shown?: boolean }>();
+
+/**
+ * Las sesiones vivas, por `device_id`, con lo que dijo el escritorio: `true` si
+ * soporta KVM (`kvm_available` del evento `sync-status`, tal cual viaja, en
+ * snake_case). Una sesión que se corta sale del mapa.
+ */
+const sessions = ref<Map<string, boolean>>(new Map());
+/** Hay sesión con algún escritorio. */
+const hasSession = computed(() => sessions.value.size > 0);
+/** El touchpad se ofrece sólo con sesión **y** un escritorio que soporta KVM. */
+const kvmAvailable = computed(() => [...sessions.value.values()].some(Boolean));
+
+let disposed = false;
+let unlistenStatus: UnlistenFn | null = null;
+
+onMounted(async () => {
+	try {
+		const un = await listen<{ device_id: string; connected: boolean; kvm_available?: boolean }>(
+			'sync-status',
+			(e) => {
+				const next = new Map(sessions.value);
+				if (e.payload.connected) {
+					next.set(e.payload.device_id, e.payload.kvm_available === true);
+				} else {
+					next.delete(e.payload.device_id);
+				}
+				sessions.value = next;
+			}
+		);
+		if (disposed) un();
+		else unlistenStatus = un;
+	} catch (error) {
+		console.error('No se pudo escuchar el estado de la sesión', error);
+	}
+});
 
 /** `true` cuando el último envío falló por no haber sesión con el escritorio. */
 const offline = ref(false);
@@ -76,6 +112,14 @@ watch(
 	}
 );
 
+// Si el touchpad deja de estar disponible con un dedo apoyado, se cancela el gesto.
+watch(kvmAvailable, (available) => {
+	if (!available) {
+		gestures.cancel();
+		contacts.value = 0;
+	}
+});
+
 function onDown(e: PointerEvent): void {
 	(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
 	activePointers.value.add(e.pointerId);
@@ -99,18 +143,31 @@ function click(button: 'left' | 'right'): void {
 	send({ event: 'pointer_button', button, pressed: false });
 }
 
-onUnmounted(() => gestures.cancel());
+onUnmounted(() => {
+	disposed = true;
+	unlistenStatus?.();
+	gestures.cancel();
+});
 </script>
 
 <template>
   <section class="flex min-h-0 flex-1 flex-col gap-3 p-4">
+    <EmptyState
+      v-if="!kvmAvailable"
+      class="min-h-48 min-w-0 flex-1 rounded-corner-l border border-ui-line bg-ui-surface/70 p-4 shadow-surface-m"
+      :title="hasSession ? t('touchpad.unavailableTitle') : t('touchpad.noSessionTitle')"
+      :note="hasSession ? t('touchpad.unavailable') : t('touchpad.noConnection')"
+      icon="input-touchpad"
+      icon-type="symbol" />
+
     <output
-      v-if="offline"
+      v-if="kvmAvailable && offline"
       class="rounded-corner-m bg-ui-surface/70 px-4 py-3 text-center text-sm text-tx-muted">
       {{ t('touchpad.noConnection') }}
     </output>
 
     <div
+      v-if="kvmAvailable"
       role="application"
       :aria-label="t('touchpad.surface')"
       class="flex min-h-48 min-w-0 flex-1 touch-none select-none flex-col items-center justify-center gap-3 rounded-corner-l border border-ui-line p-4 shadow-surface-m transition-colors duration-150 ease-in-out"
@@ -130,7 +187,7 @@ onUnmounted(() => gestures.cancel());
       <p class="text-center text-sm text-tx-muted">{{ t('touchpad.help') }}</p>
     </div>
 
-    <div class="grid min-w-0 grid-cols-2 gap-3">
+    <div v-if="kvmAvailable" class="grid min-w-0 grid-cols-2 gap-3">
       <ActionButton
         :label="t('touchpad.leftClick')"
         variant="secondary"

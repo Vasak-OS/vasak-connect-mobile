@@ -53,6 +53,9 @@ touchpad:
   leftClick: Clic izquierdo
   rightClick: Clic derecho
   noConnection: No hay conexión con el escritorio. Vinculá y conectá un escritorio desde Inicio.
+  unavailableTitle: Touchpad no disponible
+  unavailable: Este escritorio no soporta el control remoto de entrada (KVM), así que el touchpad no está disponible. Probá actualizar VasakOS en la PC.
+  noSessionTitle: Sin conexión
 segundaPantalla:
   titulo: Segunda pantalla
   descripcion: Usá el teléfono como pantalla extendida del escritorio.

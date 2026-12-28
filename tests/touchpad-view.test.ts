@@ -24,21 +24,39 @@ mock.module('@tauri-apps/api/core', () => ({
 	},
 }));
 
+// El touchpad sólo se ofrece con sesión y KVM: el doble de `listen` guarda el
+// oyente de `sync-status` para que cada prueba pueda emitir el estado.
+const eventos = await import('@tauri-apps/api/event');
+const oyentes: Array<(e: { payload: unknown }) => void> = [];
+mock.module('@tauri-apps/api/event', () => ({
+	...eventos,
+	listen: async (_nombre: string, manejador: (e: { payload: unknown }) => void) => {
+		oyentes.push(manejador);
+		return () => {};
+	},
+}));
+
 const { default: TouchpadView } = await import('../src/views/TouchpadView.vue');
 
 beforeEach(() => {
 	invocaciones.length = 0;
+	oyentes.length = 0;
 });
 
-function montar(shown: boolean): VueWrapper {
-	return mount(TouchpadView, { props: { shown } });
+async function montar(shown: boolean): Promise<VueWrapper> {
+	const wrapper = mount(TouchpadView, { props: { shown } });
+	// Sesión viva con un escritorio que soporta KVM.
+	await flushPromises();
+	for (const o of oyentes) o({ payload: { device_id: 'pc', connected: true, kvm_available: true } });
+	await flushPromises();
+	return wrapper;
 }
 
 const enviosDeEntrada = () => invocaciones.filter((i) => i.comando === 'send_input');
 
 describe('la vista del touchpad al ocultarse', () => {
 	test('con la vista visible, un clic manda la entrada al escritorio', async () => {
-		const wrapper = montar(true);
+		const wrapper = await montar(true);
 		await wrapper.findAll('button')[0].trigger('click');
 		await flushPromises();
 		expect(enviosDeEntrada()).toHaveLength(1);
@@ -51,7 +69,7 @@ describe('la vista del touchpad al ocultarse', () => {
 	});
 
 	test('con la vista oculta, un flush que llega tarde no manda la entrada', async () => {
-		const wrapper = montar(false);
+		const wrapper = await montar(false);
 		await wrapper.findAll('button')[0].trigger('click');
 		await flushPromises();
 		expect(enviosDeEntrada()).toHaveLength(0);
@@ -59,7 +77,7 @@ describe('la vista del touchpad al ocultarse', () => {
 	});
 
 	test('al ocultarse se olvida el dedo que quedó apoyado', async () => {
-		const wrapper = montar(true);
+		const wrapper = await montar(true);
 		const superficie = wrapper.find('[role="application"]');
 		await superficie.trigger('pointerdown', { pointerId: 1 });
 		expect(superficie.classes()).toContain('bg-ui-surface');
