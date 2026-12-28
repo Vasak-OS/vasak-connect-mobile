@@ -403,8 +403,9 @@ struct SyncStatusPayload {
     connected: bool,
     /// ¿El escritorio soporta KVM? Sale de la capacidad `Input` que anunció en su
     /// `Hello` (ver [`sync::handshake`]). La interfaz lo usa para habilitar o mostrar
-    /// «no disponible» el touchpad. Al desconectar viaja en `false`: sin sesión no hay
-    /// KVM que ofrecer.
+    /// «no disponible» el touchpad. Al desconectar viaja en `false`; la interfaz lo tipa
+    /// como opcional (`kvm_available?`) por robustez: si llegara ausente, se trata como
+    /// sin KVM, porque sin sesión no hay KVM que ofrecer.
     kvm_available: bool,
 }
 
@@ -752,6 +753,10 @@ impl SessionTable {
     /// puede salir y dejar su canal cerrado antes de que `remove` corra (hasta el
     /// próximo keepalive de `run_loop`), y encolar ahí daría `Dropped` habiendo otra
     /// sesión viva. No muta `current` (eso es tarea de `remove`): sólo elige destino.
+    // NOTA(#25): la selección es ciega a la capacidad Input. Con dos escritorios
+    // conectados (uno con KVM, otro sin), puede elegir el escritorio sin Input, que
+    // rechaza la entrada (la UI ofrece el touchpad porque alguna sesión tiene KVM). El
+    // ruteo capability-aware / la selección explícita de escritorio se trackean en #25.
     fn current_live(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         if let Some((id, out)) = self.current() {
             if !out.is_closed() {

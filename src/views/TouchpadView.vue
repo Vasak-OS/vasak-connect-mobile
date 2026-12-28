@@ -84,8 +84,9 @@ function send(input: PointerInput): void {
 		batch = [];
 		// Si la vista se ocultó entre que se agendó el envío y este flush, no se
 		// manda: un flush tardío no debe mover el puntero de la PC ya fuera del
-		// touchpad.
-		if (props.shown === false) return;
+		// touchpad. Tampoco se manda si el touchpad dejó de estar disponible (llegó
+		// `kvm_available:false` o se desconectó): el destino ya no es válido.
+		if (props.shown === false || !kvmAvailable.value) return;
 		invoke('send_input', { events }).then(
 			() => {
 				offline.value = false;
@@ -112,15 +113,15 @@ watch(
 	}
 );
 
-// Si el touchpad deja de estar disponible con un dedo apoyado, se cancela el gesto.
-// Al recuperar la disponibilidad, se limpia el aviso obsoleto de «sin conexión»: una
-// sesión KVM fresca invalida el `no_session` del último envío (el fallback de errores
-// se mantiene: un envío que falle vuelve a marcar `offline`).
 watch(kvmAvailable, (available) => {
+	// Si el touchpad deja de estar disponible con un dedo apoyado, se cancela el gesto.
 	if (!available) {
 		gestures.cancel();
 		activePointers.value.clear();
 	} else {
+		// Al recuperar la disponibilidad se limpia el aviso obsoleto de «sin conexión»:
+		// una sesión KVM fresca invalida el `no_session` del último envío (el fallback
+		// de errores se mantiene: un envío que falle vuelve a marcar `offline`).
 		offline.value = false;
 	}
 });
