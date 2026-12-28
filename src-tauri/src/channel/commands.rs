@@ -1256,7 +1256,9 @@ mod tests {
     async fn cancelar_la_future_de_la_sesion_limpia_la_tabla_y_aborta_los_lectores() {
         let sessions = Arc::new(Mutex::new(SessionTable::default()));
         let screencast = Arc::new(ScreencastManager::default());
-        screencast.register("flujo-a".into(), 1, lector_colgado());
+        let lector = lector_colgado();
+        let tarea_lector = lector.inner().abort_handle();
+        screencast.register("flujo-a".into(), 1, lector);
 
         // Cuerpo de `sync_connect` posterior a `register`: nunca termina solo.
         let cuerpo = {
@@ -1280,8 +1282,13 @@ mod tests {
             sessions.lock().unwrap().current().is_none(),
             "quedó una entrada stale en la tabla de sesiones"
         );
+        // El Drop no sólo saca al lector del registro: lo aborta. Se espera a que el
+        // runtime procese la cancelación y se afirma sobre el handle guardado, para
+        // que un retiro-sin-aborto no pase la prueba en silencio.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
-            !screencast.abort("flujo-a"),
+            tarea_lector.is_finished(),
             "el lector de segunda pantalla quedó huérfano"
         );
     }
