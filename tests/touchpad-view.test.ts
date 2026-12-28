@@ -14,12 +14,15 @@ import { beforeEach, describe, expect, mock, test } from 'bun:test';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 
 const invocaciones: Array<{ comando: string; args: Record<string, unknown> | undefined }> = [];
+/** Error con el que rechaza `send_input`; `null` deja que el envío salga bien. */
+let falloDeEnvio: string | null = null;
 
 const core = await import('@tauri-apps/api/core');
 mock.module('@tauri-apps/api/core', () => ({
 	...core,
 	invoke: async (comando: string, args?: Record<string, unknown>) => {
 		invocaciones.push({ comando, args });
+		if (comando === 'send_input' && falloDeEnvio !== null) throw falloDeEnvio;
 		return undefined;
 	},
 }));
@@ -41,6 +44,7 @@ const { default: TouchpadView } = await import('../src/views/TouchpadView.vue');
 beforeEach(() => {
 	invocaciones.length = 0;
 	oyentes.length = 0;
+	falloDeEnvio = null;
 });
 
 async function montar(shown: boolean): Promise<VueWrapper> {
@@ -187,6 +191,25 @@ describe('el touchpad sólo se ofrece con sesión y un escritorio con KVM', () =
 		emitir({ device_id: 'pc', connected: true, kvm_available: true });
 		await flushPromises();
 		expect(wrapper.find('[role="application"]').classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+
+	test('al reconectar tras un «no_session» el aviso de sin conexión desaparece sin un envío exitoso', async () => {
+		const wrapper = await montar(true);
+		falloDeEnvio = 'no_session';
+		await wrapper.findAll('button')[0].trigger('click');
+		await flushPromises();
+		expect(wrapper.find('output').exists()).toBe(true);
+		expect(wrapper.find('output').text()).toContain('touchpad.noConnection');
+
+		emitir({ device_id: 'pc', connected: false });
+		await flushPromises();
+		emitir({ device_id: 'pc', connected: true, kvm_available: true });
+		await flushPromises();
+
+		// La sesión volvió y no hubo ningún envío nuevo: el aviso viejo no puede reaparecer.
+		expect(wrapper.find('[role="application"]').exists()).toBe(true);
+		expect(wrapper.find('output').exists()).toBe(false);
 		wrapper.unmount();
 	});
 });
