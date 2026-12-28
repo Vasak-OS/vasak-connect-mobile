@@ -140,6 +140,15 @@ async fn identity_for(
     Ok(id)
 }
 
+/// Las capacidades que anuncia este teléfono en su `PeerInfo`. Fuente única del
+/// conjunto, usada en el pareo y en la reconexión para sincronizar.
+///
+/// El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por capacidad,
+/// así que sin anunciarla le rechazaría la entrada del KVM.
+fn phone_capabilities() -> BTreeSet<Capability> {
+    BTreeSet::from([Capability::Input])
+}
+
 /// Libera el pareo en curso (guardia + canal de confirmación). Se llama al terminar
 /// y en cualquier salida temprana después de haberlo reservado.
 fn release_pairing(state: &State<'_, ChannelState>) {
@@ -199,9 +208,7 @@ async fn pair_request(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        // El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por
-        // capacidad, así que sin anunciarla le rechazaría la entrada del KVM.
-        capabilities: BTreeSet::from([Capability::Input]),
+        capabilities: phone_capabilities(),
     };
 
     let (confirm_tx, confirm_rx) = oneshot::channel::<bool>();
@@ -470,9 +477,7 @@ async fn sync_connect(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        // El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por
-        // capacidad, así que sin anunciarla le rechazaría la entrada del KVM.
-        capabilities: BTreeSet::from([Capability::Input]),
+        capabilities: phone_capabilities(),
     };
 
     // Con tope de tiempo: un escritorio que acepta el TCP pero no completa el TLS no
