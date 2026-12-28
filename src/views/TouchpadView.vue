@@ -21,9 +21,14 @@ const props = defineProps<{ shown?: boolean }>();
 
 /** `true` cuando el último envío falló por no haber sesión con el escritorio. */
 const offline = ref(false);
-/** Cuántos dedos están apoyados: `active` no parpadea al levantar sólo uno de dos. */
-const contacts = ref(0);
-const active = computed(() => contacts.value > 0);
+/**
+ * IDs de los dedos apoyados (no un contador): `active` no parpadea al levantar sólo
+ * uno de dos, y soltar un dedo ya descartado (por ejemplo tras ocultar la vista) no
+ * descuenta de más a los que siguen abajo. `ref` envuelve el `Set` en un proxy
+ * reactivo: `add`/`delete`/`clear` disparan el `computed`.
+ */
+const activePointers = ref(new Set<number>());
+const active = computed(() => activePointers.value.size > 0);
 
 /** Los eventos emitidos en el mismo instante viajan juntos, en un solo comando. */
 let batch: PointerInput[] = [];
@@ -66,14 +71,14 @@ watch(
 	(shown) => {
 		if (shown === false) {
 			gestures.cancel();
-			contacts.value = 0;
+			activePointers.value.clear();
 		}
 	}
 );
 
 function onDown(e: PointerEvent): void {
 	(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-	contacts.value += 1;
+	activePointers.value.add(e.pointerId);
 	gestures.down(e.pointerId, e.clientX, e.clientY);
 }
 function onMove(e: PointerEvent): void {
@@ -81,11 +86,11 @@ function onMove(e: PointerEvent): void {
 }
 function onUp(e: PointerEvent): void {
 	gestures.up(e.pointerId);
-	contacts.value = Math.max(0, contacts.value - 1);
+	activePointers.value.delete(e.pointerId);
 }
 function onCancel(): void {
 	gestures.cancel();
-	contacts.value = 0;
+	activePointers.value.clear();
 }
 
 /** Los botones físicos del touchpad: clic izquierdo y derecho por separado. */
