@@ -255,6 +255,7 @@ mod tests {
             kind: DeviceKind::Desktop,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: "AA:BB".to_string(),
+            capabilities: Default::default(),
         }
     }
 
@@ -267,11 +268,12 @@ mod tests {
     }
 
     #[test]
-    fn el_movil_habla_el_protocolo_5_que_el_escritorio_acepta() {
+    fn el_movil_habla_el_protocolo_6_que_el_escritorio_acepta() {
         // El HELLO del móvil se arma con `PROTOCOL_VERSION` (commands.rs): con la
         // 0.9 del crate valía 2 y el daemon lo rechazaba. La 0.14 subió a la 5 (suma
-        // la segunda pantalla); las dos puntas la negocian en el `Hello`.
-        assert_eq!(PROTOCOL_VERSION, 5);
+        // la segunda pantalla) y la 0.15 a la 6 (suma el control de entrada del KVM,
+        // `Message::Input`); las dos puntas la negocian en el `Hello`.
+        assert_eq!(PROTOCOL_VERSION, 6);
         assert!(vasak_connect_protocol::pure::protocol_compatible(
             PROTOCOL_VERSION
         ));

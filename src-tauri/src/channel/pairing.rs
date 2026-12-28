@@ -291,6 +291,7 @@ mod tests {
             kind,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: fingerprint.to_string(),
+            capabilities: Default::default(),
         }
     }
 
@@ -438,6 +439,7 @@ mod tests {
             kind: DeviceKind::Desktop,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: "huella-que-el-par-declara".to_string(),
+            capabilities: Default::default(),
         };
         let fingerprint = "AA:BB:CC:DD";
 

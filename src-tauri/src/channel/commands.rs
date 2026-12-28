@@ -198,6 +198,7 @@ async fn pair_request(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
+        capabilities: Default::default(),
     };
 
     let (confirm_tx, confirm_rx) = oneshot::channel::<bool>();
@@ -482,6 +483,7 @@ async fn sync_connect(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
+        capabilities: Default::default(),
     };
 
     // Con tope de tiempo: un escritorio que acepta el TCP pero no completa el TLS no
