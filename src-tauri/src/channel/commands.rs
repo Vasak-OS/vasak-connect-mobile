@@ -503,10 +503,18 @@ async fn sync_connect(
 
     // Se registra el emisor de la sesión para que los comandos de segunda pantalla
     // (`second_screen_start`/`stop`) puedan inyectarle mensajes salientes sin ser
-    // dueños del socket. Se quita al cortarse la sesión (más abajo).
-    if let Ok(mut table) = state.sessions.lock() {
-        table.register(session_id, out_tx.clone());
-    }
+    // dueños del socket. El guard garantiza que, al soltarse —corte ordenado, error, o
+    // cancelación/panic de esta future—, se retire el emisor de la tabla, se aborten
+    // los lectores de segunda pantalla de esta sesión y se avise «desconectado». Antes
+    // esa limpieza era una sentencia al final, que no corría si la future se cancelaba
+    // o paniqueaba después de registrar, dejando una entrada stale en `live` (#26).
+    let _session = SessionGuard::register(
+        state.sessions.clone(),
+        state.screencast.clone(),
+        session_id,
+        out_tx.clone(),
+        Some((app.clone(), device_id.clone())),
+    );
 
     // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
     // side-stream contra la misma IP del escritorio y el `payload_port` ofrecido,
@@ -540,41 +548,11 @@ async fn sync_connect(
     )
     .await;
 
-    // La sesión se cayó: se limpian SÓLO los recursos de segunda pantalla de ESTA
-    // sesión —sus lectores abiertos y sus pedidos armados que nunca recibieron
-    // oferta— y se retira su emisor de la tabla. Los de otra sesión viva quedan
-    // intactos. Antes de avisar «desconectado». Se emite «inactivo» por cada uno para
-    // que el webview no se quede con el último cuadro congelado ni esperando para
-    // siempre un arranque que ya no llega.
-    let cleanup = state.screencast.abort_session(session_id);
-    for id in cleanup.streams {
-        emit_state(
-            &app,
-            &id,
-            None,
-            false,
-            Some("la sesión con el escritorio se cortó".to_string()),
-        );
-    }
-    for request_id in cleanup.requests {
-        emit_state(
-            &app,
-            &request_id,
-            Some(&request_id),
-            false,
-            Some("la sesión con el escritorio se cortó".to_string()),
-        );
-    }
-    if let Ok(mut table) = state.sessions.lock() {
-        table.remove(session_id);
-    }
-    let _ = app.emit(
-        SYNC_STATUS,
-        SyncStatusPayload {
-            device_id,
-            connected: false,
-        },
-    );
+    // La sesión se cayó (o `run_loop` volvió): `_session` se suelta al salir de alcance
+    // —acá o en una cancelación/panic— y su `Drop` hace toda la limpieza: retira el
+    // emisor de la tabla, aborta SÓLO los recursos de segunda pantalla de ESTA sesión
+    // avisando «inactivo» de cada uno, y emite «desconectado». Los de otra sesión viva
+    // quedan intactos.
     result.map_err(|e| e.to_string())
 }
 
@@ -640,6 +618,95 @@ impl SessionTable {
     fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         let id = self.current?;
         self.live.get(&id).map(|out| (id, out.clone()))
+    }
+}
+
+/// Dueño del ciclo de vida de una sesión de sincronización en la [`SessionTable`].
+/// Registra el emisor de la sesión al construirse y, al soltarse, retira su entrada
+/// de la tabla, aborta sus lectores de segunda pantalla y avisa «desconectado» a la
+/// interfaz —**pase lo que pase** con la future de `sync_connect`: corte ordenado,
+/// error, o cancelación/panic entre `register` y el final—.
+///
+/// Antes esa limpieza era una sentencia al final de `sync_connect`, que no corría si
+/// la future se cancelaba o paniqueaba después de `register`, dejando una entrada
+/// *stale* en `live` (y lectores de segunda pantalla huérfanos). Un `Drop` la vuelve
+/// cancel-safe, y cubre por igual a los tres consumidores de la tabla —touchpad,
+/// segunda pantalla y screencast— que comparten esta misma propiedad del ciclo de
+/// vida. Ancla: #26.
+struct SessionGuard {
+    sessions: Arc<Mutex<SessionTable>>,
+    screencast: Arc<ScreencastManager>,
+    id: SessionId,
+    /// Con qué avisarle a la interfaz al soltarse: el `AppHandle` y el `device_id`
+    /// para el evento [`SYNC_STATUS`] «desconectado». `None` en las pruebas, que
+    /// ejercen sólo la limpieza de las estructuras (el núcleo del bug) sin una app.
+    notify: Option<(AppHandle, String)>,
+}
+
+impl SessionGuard {
+    /// Anota el emisor de la sesión en la tabla y devuelve el guard que la limpiará al
+    /// salir de alcance. El candado envenenado se saltea igual que en el resto del
+    /// canal: la sesión simplemente no se publica.
+    fn register(
+        sessions: Arc<Mutex<SessionTable>>,
+        screencast: Arc<ScreencastManager>,
+        id: SessionId,
+        out: mpsc::Sender<Message>,
+        notify: Option<(AppHandle, String)>,
+    ) -> Self {
+        if let Ok(mut table) = sessions.lock() {
+            table.register(id, out);
+        }
+        SessionGuard {
+            sessions,
+            screencast,
+            id,
+            notify,
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // Limpiar SÓLO los recursos de segunda pantalla de ESTA sesión —sus lectores
+        // abiertos y sus pedidos armados que nunca recibieron oferta— y avisar
+        // «inactivo» por cada uno para que el webview no se quede con el último cuadro
+        // congelado ni esperando para siempre un arranque que ya no llega. Los de otra
+        // sesión viva quedan intactos.
+        let cleanup = self.screencast.abort_session(self.id);
+        if let Some((app, _)) = &self.notify {
+            for id in cleanup.streams {
+                emit_state(
+                    app,
+                    &id,
+                    None,
+                    false,
+                    Some("la sesión con el escritorio se cortó".to_string()),
+                );
+            }
+            for request_id in cleanup.requests {
+                emit_state(
+                    app,
+                    &request_id,
+                    Some(&request_id),
+                    false,
+                    Some("la sesión con el escritorio se cortó".to_string()),
+                );
+            }
+        }
+        // Retirar el emisor de la tabla. Si era la actual, `remove` elige otra viva.
+        if let Ok(mut table) = self.sessions.lock() {
+            table.remove(self.id);
+        }
+        if let Some((app, device_id)) = &self.notify {
+            let _ = app.emit(
+                SYNC_STATUS,
+                SyncStatusPayload {
+                    device_id: device_id.clone(),
+                    connected: false,
+                },
+            );
+        }
     }
 }
 
@@ -1183,5 +1250,39 @@ mod tests {
         tabla.register(1, emisor());
         tabla.remove(1);
         assert!(tabla.current().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelar_la_future_de_la_sesion_limpia_la_tabla_y_aborta_los_lectores() {
+        let sessions = Arc::new(Mutex::new(SessionTable::default()));
+        let screencast = Arc::new(ScreencastManager::default());
+        screencast.register("flujo-a".into(), 1, lector_colgado());
+
+        // Cuerpo de `sync_connect` posterior a `register`: nunca termina solo.
+        let cuerpo = {
+            let guard =
+                SessionGuard::register(sessions.clone(), screencast.clone(), 1, emisor(), None);
+            async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }
+        };
+        assert!(
+            sessions.lock().unwrap().current().is_some(),
+            "la sesión debía quedar registrada"
+        );
+
+        // Se cancela la future (se la dropea) sin que llegue al final.
+        let resultado = tokio::time::timeout(Duration::from_millis(10), cuerpo).await;
+        assert!(resultado.is_err(), "la future debía cancelarse por timeout");
+
+        assert!(
+            sessions.lock().unwrap().current().is_none(),
+            "quedó una entrada stale en la tabla de sesiones"
+        );
+        assert!(
+            !screencast.abort("flujo-a"),
+            "el lector de segunda pantalla quedó huérfano"
+        );
     }
 }
