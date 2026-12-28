@@ -1426,6 +1426,11 @@ mod pointer_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn el_telefono_anuncia_el_control_de_entrada() {
+        assert!(phone_capabilities().contains(&Capability::Input));
+    }
+
     /// Un lector que nunca termina solo: sólo sale si lo abortan.
     fn lector_colgado() -> tauri::async_runtime::JoinHandle<()> {
         tauri::async_runtime::spawn(std::future::pending::<()>())
