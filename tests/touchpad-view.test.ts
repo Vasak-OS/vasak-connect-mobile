@@ -42,6 +42,11 @@ describe('la vista del touchpad al ocultarse', () => {
 		await wrapper.findAll('button')[0].trigger('click');
 		await flushPromises();
 		expect(enviosDeEntrada()).toHaveLength(1);
+		// Un solo envío con el par completo, para que el backend nunca parta press/release.
+		expect(enviosDeEntrada()[0].args?.events).toEqual([
+			{ event: 'pointer_button', button: 'left', pressed: true },
+			{ event: 'pointer_button', button: 'left', pressed: false },
+		]);
 		wrapper.unmount();
 	});
 
