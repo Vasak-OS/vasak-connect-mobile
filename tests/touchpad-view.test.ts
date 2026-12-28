@@ -87,7 +87,7 @@ describe('la vista del touchpad al ocultarse', () => {
 		wrapper.unmount();
 	});
 	test('soltar un dedo descartado al ocultar no apaga la superficie si otro sigue apoyado', async () => {
-		const wrapper = montar(true);
+		const wrapper = await montar(true);
 		const superficie = wrapper.find('[role="application"]');
 		await superficie.trigger('pointerdown', { pointerId: 1 });
 		await wrapper.setProps({ shown: false });
@@ -105,7 +105,7 @@ describe('la vista del touchpad al ocultarse', () => {
 	});
 
 	test('ocultar cancela el gesto en curso: el dedo nuevo mueve el puntero y no hace scroll', async () => {
-		const wrapper = montar(true);
+		const wrapper = await montar(true);
 		const superficie = wrapper.find('[role="application"]');
 		// Un dedo queda apoyado en medio de un gesto cuando se oculta la vista.
 		await superficie.trigger('pointerdown', { pointerId: 1, clientX: 10, clientY: 10 });
