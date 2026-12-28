@@ -28,7 +28,7 @@ mock.module('@tauri-apps/api/core', () => ({
 }));
 
 // El touchpad sólo se ofrece con sesión y KVM: el doble de `listen` guarda el
-// oyente de `sync-status` para que cada prueba pueda emit el estado.
+// oyente de `sync-status` para que cada prueba pueda emitir el estado.
 const eventModule = await import('@tauri-apps/api/event');
 const listeners: Array<(e: { payload: unknown }) => void> = [];
 mock.module('@tauri-apps/api/event', () => ({
@@ -91,7 +91,7 @@ describe('la vista del touchpad al ocultarse', () => {
 		expect(surface.classes()).toContain('bg-ui-surface/70');
 		wrapper.unmount();
 	});
-	test('soltar un dedo descartado al ocultar no apaga la surface si otro sigue apoyado', async () => {
+	test('soltar un dedo descartado al ocultar no apaga la superficie si otro sigue apoyado', async () => {
 		const wrapper = await mountView(true);
 		const surface = wrapper.find('[role="application"]');
 		await surface.trigger('pointerdown', { pointerId: 1 });
@@ -100,7 +100,7 @@ describe('la vista del touchpad al ocultarse', () => {
 		await surface.trigger('pointerdown', { pointerId: 2 });
 		await surface.trigger('pointerup', { pointerId: 1 });
 
-		// El dedo 2 sigue abajo: la surface tiene que seguir activa.
+		// El dedo 2 sigue abajo: la superficie tiene que seguir activa.
 		expect(surface.classes()).toContain('bg-ui-surface');
 		expect(surface.classes()).not.toContain('bg-ui-surface/70');
 
@@ -142,7 +142,7 @@ describe('el touchpad sólo se ofrece con sesión y un escritorio con KVM', () =
 		return wrapper;
 	};
 
-	test('un escritorio sin KVM muestra «no disponible» y no ofrece surface ni clics', async () => {
+	test('un escritorio sin KVM muestra «no disponible» y no ofrece superficie ni clics', async () => {
 		const wrapper = await mountWithoutState();
 		emit({ device_id: 'pc', connected: true, kvm_available: false });
 		await flushPromises();
