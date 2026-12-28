@@ -31,8 +31,9 @@ use super::screencast::{self, ScreencastSink, ScreencastStream};
 use super::store::{self, PairedPeer};
 use super::transport::{self, Session, SessionError};
 use super::{
-    apply_event, pairing, snapshot, sync, ChannelState, SessionId, PAIRING_RESULT, PAIRING_SAS,
-    PEERS_CHANGED, SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE, SELF_NAME, SYNC_STATUS,
+    apply_event, pairing, snapshot, sync, try_send_inputs, ChannelState, InputError, SessionId,
+    PAIRING_RESULT, PAIRING_SAS, PEERS_CHANGED, SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE,
+    SELF_NAME, SYNC_STATUS,
 };
 
 /// Cuánto se le da a un pareo antes de cortarlo. Un escritorio que acepta el TCP
@@ -273,27 +274,6 @@ impl Drop for AbortWorkers {
     }
 }
 
-/// Retira la cola de salida de la sesión (`session_out`) al soltarse, y **sólo si
-/// sigue siendo la propia**: así una sesión que termina no deja al touchpad sin
-/// destino cuando otra más nueva ya publicó la suya. Al ser un `Drop`, también
-/// corre si la tarea se cancela.
-struct SessionOutGuard<'a> {
-    state: &'a ChannelState,
-    mine: mpsc::Sender<Message>,
-}
-
-impl Drop for SessionOutGuard<'_> {
-    fn drop(&mut self) {
-        // Un candado envenenado no impide retirar la cola: se recupera el valor.
-        let mut inner = self
-            .state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.retire_session_out(&self.mine);
-    }
-}
-
 /// Abre el TLS, parte la sesión en una tarea lectora y una escritora, y corre el
 /// pareo sobre los canales que las conectan.
 async fn pair_session(
@@ -510,19 +490,6 @@ async fn sync_connect(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Con la sesión establecida, el touchpad (`send_input`) puede mandar por esta cola.
-    // El guard la retira al volver —termine, falle o se cancele la tarea—, y sólo si
-    // sigue siendo la de esta sesión.
-    state
-        .inner
-        .lock()
-        .map_err(|_| "estado envenenado")?
-        .session_out = Some(out_tx.clone());
-    let _session_out = SessionOutGuard {
-        state: &state,
-        mine: out_tx.clone(),
-    };
-
     // Recién con la sesión establecida se avisa «conectado».
     let _ = app.emit(
         SYNC_STATUS,
@@ -659,12 +626,22 @@ fn send_input(state: State<'_, ChannelState>, events: Vec<PointerInput>) -> Resu
 
 /// El cuerpo de `send_input`, sin el envoltorio de Tauri para poder probarlo.
 fn send_input_batch(state: &ChannelState, events: Vec<PointerInput>) -> Result<(), String> {
-    state
-        .inner
+    // El destino es la sesión actual de la tabla —el mismo que usa la segunda
+    // pantalla—, así el touchpad sigue andando mientras quede alguna sesión viva y
+    // una que se cae no se lleva el destino de otra. Se recupera un candado
+    // envenenado (`into_inner`) porque es un camino caliente: un envenenamiento
+    // transitorio no debe dejar el touchpad muerto. Se clona el emisor y se suelta el
+    // candado antes de encolar (sin `.await` con el candado tomado).
+    let current = state
+        .sessions
         .lock()
-        .map_err(|_| "estado envenenado".to_string())?
-        .push_inputs(events.into_iter().map(InputEvent::from).collect())
-        .map_err(|e| e.code().to_string())
+        .unwrap_or_else(|e| e.into_inner())
+        .current();
+    match current {
+        Some((_, tx)) => try_send_inputs(&tx, events.into_iter().map(InputEvent::from).collect())
+            .map_err(|e| e.code().to_string()),
+        None => Err(InputError::NoSession.code().to_string()),
+    }
 }
 
 // ── Segunda pantalla ───────────────────────────────────────────────────────────
@@ -716,12 +693,14 @@ impl SessionTable {
         self.current = Some(id);
     }
 
-    /// Remueve una sesión que se cayó. Si era la actual, elige otra viva (cualquiera)
-    /// para no dejar los comandos sin destino mientras quede alguna en pie.
+    /// Remueve una sesión que se cayó. Si era la actual, elige la viva más reciente
+    /// (el `SessionId` mayor, que es monótono) para no dejar los comandos sin destino
+    /// mientras quede alguna en pie, y de forma determinística: la última en conectar,
+    /// no una cualquiera del orden arbitrario del `HashMap`.
     fn remove(&mut self, id: SessionId) {
         self.live.remove(&id);
         if self.current == Some(id) {
-            self.current = self.live.keys().next().copied();
+            self.current = self.live.keys().max().copied();
         }
     }
 
@@ -1249,7 +1228,7 @@ mod pointer_tests {
     fn con_la_cola_llena_el_envio_falla_con_el_codigo_dropped() {
         let state = ChannelState::default();
         let (tx, mut rx) = mpsc::channel(1);
-        state.inner.lock().unwrap().session_out = Some(tx);
+        state.sessions.lock().unwrap().register(1, tx);
         assert_eq!(
             send_input_batch(&state, vec![mov(1), mov(2)]),
             Err("dropped".to_string())
@@ -1261,7 +1240,7 @@ mod pointer_tests {
     fn con_sesion_el_lote_llega_convertido_y_en_orden() {
         let state = ChannelState::default();
         let (tx, mut rx) = mpsc::channel(4);
-        state.inner.lock().unwrap().session_out = Some(tx);
+        state.sessions.lock().unwrap().register(1, tx);
         send_input_batch(&state, vec![mov(1), mov(2)]).unwrap();
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -1271,6 +1250,82 @@ mod pointer_tests {
             rx.try_recv().unwrap(),
             Message::Input(InputEvent::PointerMotion { dx: 2, dy: 0 })
         );
+    }
+
+    #[test]
+    fn al_caerse_la_sesion_actual_el_touchpad_sigue_por_la_sobreviviente() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, tx_a);
+            tabla.register(2, tx_b); // B, la más reciente, es la actual.
+            tabla.remove(2); // Se cae la actual.
+        }
+        send_input_batch(&state, vec![mov(9)]).unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 9, dy: 0 })
+        );
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn el_touchpad_manda_a_la_sesion_mas_reciente() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, tx_a);
+            tabla.register(2, tx_b);
+        }
+        send_input_batch(&state, vec![mov(1)]).unwrap();
+        assert!(rx_b.try_recv().is_ok());
+        assert!(rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn al_caerse_la_ultima_sesion_el_touchpad_da_no_session() {
+        let state = ChannelState::default();
+        let (tx, _rx) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, tx);
+            tabla.remove(1);
+        }
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
+    fn al_caerse_la_actual_la_tabla_elige_la_mayor_de_las_vivas() {
+        // El orden de un `HashMap` cambia con cada instancia (semilla aleatoria): se
+        // repite con tablas nuevas para que un `keys().next()` no pase por suerte.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            for id in 1..=3 {
+                tabla.register(id, mpsc::channel(1).0);
+            }
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
+            tabla.remove(3);
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
+            tabla.remove(2);
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(1));
+        }
+    }
+
+    #[test]
+    fn quitar_una_sesion_que_no_es_la_actual_no_cambia_la_actual() {
+        let mut tabla = SessionTable::default();
+        for id in 1..=3 {
+            tabla.register(id, mpsc::channel(1).0);
+        }
+        tabla.remove(1);
+        assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
     }
 }
 
