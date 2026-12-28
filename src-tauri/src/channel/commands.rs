@@ -502,14 +502,23 @@ async fn sync_connect(
     // que, al cortarse, se limpien SÓLO sus recursos. Antes, caerse cualquier sesión
     // abortaba todos los lectores y borraba el emisor publicado, que podía ser el de
     // otra sesión todavía viva.
-    let session_id = state.next_session.fetch_add(1, Ordering::Relaxed);
-
-    // Se registra el emisor de la sesión para que los comandos de segunda pantalla
-    // (`second_screen_start`/`stop`) puedan inyectarle mensajes salientes sin ser
-    // dueños del socket. Se quita al cortarse la sesión (más abajo).
-    if let Ok(mut table) = state.sessions.lock() {
-        table.register(session_id, out_tx.clone());
-    }
+    //
+    // El id se asigna y el emisor se registra bajo el MISMO candado, para que el orden
+    // de los ids coincida siempre con el orden de registro: así `remove`, que al caer la
+    // actual elige el id mayor como «la más reciente», no puede elegir una sesión que en
+    // realidad registró antes porque dos `sync_connect` concurrentes se cruzaron entre
+    // el `fetch_add` y el `register`. Se recupera un candado envenenado (`into_inner`),
+    // consistente con el camino caliente de `send_input_batch`, para no dejar la sesión
+    // sin registrar por un envenenamiento transitorio.
+    let session_id = {
+        let mut table = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.next_session.fetch_add(1, Ordering::Relaxed);
+        // Se anota el emisor para que el touchpad y los comandos de segunda pantalla
+        // (`second_screen_start`/`stop`) le inyecten mensajes salientes sin ser dueños
+        // del socket. Se quita al cortarse la sesión (más abajo).
+        table.register(id, out_tx.clone());
+        id
+    };
 
     // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
     // side-stream contra la misma IP del escritorio y el `payload_port` ofrecido,
@@ -626,17 +635,20 @@ fn send_input(state: State<'_, ChannelState>, events: Vec<PointerInput>) -> Resu
 
 /// El cuerpo de `send_input`, sin el envoltorio de Tauri para poder probarlo.
 fn send_input_batch(state: &ChannelState, events: Vec<PointerInput>) -> Result<(), String> {
-    // El destino es la sesión actual de la tabla —el mismo que usa la segunda
-    // pantalla—, así el touchpad sigue andando mientras quede alguna sesión viva y
-    // una que se cae no se lleva el destino de otra. Se recupera un candado
-    // envenenado (`into_inner`) porque es un camino caliente: un envenenamiento
-    // transitorio no debe dejar el touchpad muerto. Se clona el emisor y se suelta el
-    // candado antes de encolar (sin `.await` con el candado tomado).
+    // El destino es la sesión viva de la tabla —la actual si su canal sigue abierto, si
+    // no la de mayor id que lo tenga—, así el touchpad sigue andando mientras quede
+    // alguna sesión viva y una que se cae no se lleva el destino de otra. Se usa
+    // `current_live` (no `current`) para saltear un emisor ya cerrado cuyo `remove`
+    // todavía no corrió: si no, el touchpad tiraría a un canal muerto y daría `Dropped`
+    // habiendo otra sesión en pie. Se recupera un candado envenenado (`into_inner`)
+    // porque es un camino caliente: un envenenamiento transitorio no debe dejar el
+    // touchpad muerto. Se clona el emisor y se suelta el candado antes de encolar (sin
+    // `.await` con el candado tomado).
     let current = state
         .sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .current();
+        .current_live();
     match current {
         Some((_, tx)) => try_send_inputs(&tx, events.into_iter().map(InputEvent::from).collect())
             .map_err(|e| e.code().to_string()),
@@ -694,9 +706,11 @@ impl SessionTable {
     }
 
     /// Remueve una sesión que se cayó. Si era la actual, elige la viva más reciente
-    /// (el `SessionId` mayor, que es monótono) para no dejar los comandos sin destino
-    /// mientras quede alguna en pie, y de forma determinística: la última en conectar,
-    /// no una cualquiera del orden arbitrario del `HashMap`.
+    /// (el `SessionId` mayor) para no dejar los comandos sin destino mientras quede
+    /// alguna en pie, y de forma determinística: la última en conectar, no una
+    /// cualquiera del orden arbitrario del `HashMap`. «Id mayor = más reciente» vale
+    /// siempre porque el id se asigna y la sesión se registra bajo el mismo candado
+    /// (ver `sync_connect`), así que el orden de los ids coincide con el de registro.
     fn remove(&mut self, id: SessionId) {
         self.live.remove(&id);
         if self.current == Some(id) {
@@ -708,6 +722,25 @@ impl SessionTable {
     fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         let id = self.current?;
         self.live.get(&id).map(|out| (id, out.clone()))
+    }
+
+    /// Como `current`, pero saltea un emisor ya cerrado: si la sesión actual sigue con
+    /// su canal abierto la devuelve; si no, elige la viva de mayor id cuyo emisor siga
+    /// abierto. Es para el camino de envío del touchpad: el writer de la sesión actual
+    /// puede salir y dejar su canal cerrado antes de que `remove` corra (hasta el
+    /// próximo keepalive de `run_loop`), y encolar ahí daría `Dropped` habiendo otra
+    /// sesión viva. No muta `current` (eso es tarea de `remove`): sólo elige destino.
+    fn current_live(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
+        if let Some((id, out)) = self.current() {
+            if !out.is_closed() {
+                return Some((id, out));
+            }
+        }
+        self.live
+            .iter()
+            .filter(|(_, out)| !out.is_closed())
+            .max_by_key(|(id, _)| **id)
+            .map(|(id, out)| (*id, out.clone()))
     }
 }
 
