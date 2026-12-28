@@ -116,7 +116,7 @@ watch(
 watch(kvmAvailable, (available) => {
 	if (!available) {
 		gestures.cancel();
-		contacts.value = 0;
+		activePointers.value.clear();
 	}
 });
 
