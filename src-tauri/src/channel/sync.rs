@@ -389,7 +389,7 @@ mod tests {
         }
     }
 
-    fn escritorio(fingerprint: &str, capabilities: &[Capability]) -> PeerInfo {
+    fn desktop(fingerprint: &str, capabilities: &[Capability]) -> PeerInfo {
         PeerInfo {
             kind: DeviceKind::Desktop,
             capabilities: capabilities.iter().copied().collect(),
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn un_escritorio_que_anuncia_input_soporta_kvm() {
-        assert!(desktop_supports_kvm(&escritorio(
+        assert!(desktop_supports_kvm(&desktop(
             "DE:SK",
             &[Capability::Input]
         )));
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn un_escritorio_sin_input_no_soporta_kvm() {
-        assert!(!desktop_supports_kvm(&escritorio("DE:SK", &[])));
+        assert!(!desktop_supports_kvm(&desktop("DE:SK", &[])));
     }
 
     #[tokio::test]
@@ -416,7 +416,7 @@ mod tests {
         let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
         let (from_run_tx, _from) = mpsc::channel::<Message>(4);
         to_run_tx
-            .send(Ok(Message::Hello(escritorio(fp, &[Capability::Input]))))
+            .send(Ok(Message::Hello(desktop(fp, &[Capability::Input]))))
             .await
             .unwrap();
         let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
@@ -431,7 +431,7 @@ mod tests {
         let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
         let (from_run_tx, _from) = mpsc::channel::<Message>(4);
         to_run_tx
-            .send(Ok(Message::Hello(escritorio(fp, &[]))))
+            .send(Ok(Message::Hello(desktop(fp, &[]))))
             .await
             .unwrap();
         let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
