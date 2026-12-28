@@ -100,8 +100,10 @@ pub struct ChannelState {
     /// caerse CUALQUIER sesión borraba el emisor de otra que seguía conectada; ahora
     /// una sesión que se cae remueve SÓLO el suyo y, si era la actual, se elige otra
     /// viva. El `Mutex` alcanza: se clona el emisor con el candado y el `.await` del
-    /// envío va con el clon ya afuera.
-    sessions: Mutex<SessionTable>,
+    /// envío va con el clon ya afuera. Va en un `Arc` para que el guard de limpieza de
+    /// cada sesión (`SessionGuard`) lo retenga y retire su entrada al salir de alcance,
+    /// incluso si la future de `sync_connect` se cancela o paniquea (#26).
+    sessions: Arc<Mutex<SessionTable>>,
     /// Los flujos de segunda pantalla activos (los lectores del side-stream).
     /// Compartido con el sumidero que corre en el bucle de sincronización, para
     /// poder cortar un flujo desde un comando y abortarlos todos al caerse la
@@ -116,7 +118,7 @@ impl Default for ChannelState {
             inner: Mutex::default(),
             clipboard_enabled: Arc::new(AtomicBool::new(true)),
             next_session: AtomicU64::new(0),
-            sessions: Mutex::new(SessionTable::default()),
+            sessions: Arc::new(Mutex::new(SessionTable::default())),
             screencast: Arc::new(ScreencastManager::default()),
         }
     }
