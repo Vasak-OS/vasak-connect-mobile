@@ -113,10 +113,15 @@ watch(
 );
 
 // Si el touchpad deja de estar disponible con un dedo apoyado, se cancela el gesto.
+// Al recuperar la disponibilidad, se limpia el aviso obsoleto de «sin conexión»: una
+// sesión KVM fresca invalida el `no_session` del último envío (el fallback de errores
+// se mantiene: un envío que falle vuelve a marcar `offline`).
 watch(kvmAvailable, (available) => {
 	if (!available) {
 		gestures.cancel();
 		activePointers.value.clear();
+	} else {
+		offline.value = false;
 	}
 });
 
