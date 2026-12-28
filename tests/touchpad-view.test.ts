@@ -63,4 +63,43 @@ describe('la vista del touchpad al ocultarse', () => {
 		expect(superficie.classes()).toContain('bg-ui-surface/70');
 		wrapper.unmount();
 	});
+	test('soltar un dedo descartado al ocultar no apaga la superficie si otro sigue apoyado', async () => {
+		const wrapper = montar(true);
+		const superficie = wrapper.find('[role="application"]');
+		await superficie.trigger('pointerdown', { pointerId: 1 });
+		await wrapper.setProps({ shown: false });
+		await wrapper.setProps({ shown: true });
+		await superficie.trigger('pointerdown', { pointerId: 2 });
+		await superficie.trigger('pointerup', { pointerId: 1 });
+
+		// El dedo 2 sigue abajo: la superficie tiene que seguir activa.
+		expect(superficie.classes()).toContain('bg-ui-surface');
+		expect(superficie.classes()).not.toContain('bg-ui-surface/70');
+
+		await superficie.trigger('pointerup', { pointerId: 2 });
+		expect(superficie.classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+
+	test('ocultar cancela el gesto en curso: el dedo nuevo mueve el puntero y no hace scroll', async () => {
+		const wrapper = montar(true);
+		const superficie = wrapper.find('[role="application"]');
+		// Un dedo queda apoyado en medio de un gesto cuando se oculta la vista.
+		await superficie.trigger('pointerdown', { pointerId: 1, clientX: 10, clientY: 10 });
+		await wrapper.setProps({ shown: false });
+		await wrapper.setProps({ shown: true });
+		invocaciones.length = 0;
+
+		// Al reabrir, un dedo nuevo se apoya y se mueve: si el reconocedor no se
+		// reinició, todavía cuenta el dedo viejo y esto sería un scroll de dos dedos.
+		await superficie.trigger('pointerdown', { pointerId: 2, clientX: 100, clientY: 100 });
+		await superficie.trigger('pointermove', { pointerId: 2, clientX: 100, clientY: 200 });
+		await superficie.trigger('pointerup', { pointerId: 2 });
+		await flushPromises();
+
+		const eventos = enviosDeEntrada().flatMap((i) => i.args?.events as Array<{ event: string }>);
+		expect(eventos.map((e) => e.event)).toContain('pointer_motion');
+		expect(eventos.map((e) => e.event)).not.toContain('pointer_scroll');
+		wrapper.unmount();
+	});
 });
