@@ -487,14 +487,6 @@ async fn sync_connect(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Recién con la sesión establecida se avisa «conectado».
-    let _ = app.emit(
-        SYNC_STATUS,
-        SyncStatusPayload {
-            device_id: device_id.clone(),
-            connected: true,
-        },
-    );
     // Id único de esta sesión: marca su emisor y sus lectores de segunda pantalla para
     // que, al cortarse, se limpien SÓLO sus recursos. Antes, caerse cualquier sesión
     // abortaba todos los lectores y borraba el emisor publicado, que podía ser el de
@@ -508,12 +500,20 @@ async fn sync_connect(
     // los lectores de segunda pantalla de esta sesión y se avise «desconectado». Antes
     // esa limpieza era una sentencia al final, que no corría si la future se cancelaba
     // o paniqueaba después de registrar, dejando una entrada stale en `live` (#26).
+    //
+    // El aviso «conectado» lo emite ahora el propio `register`, bajo el mismo lock de la
+    // tabla que la inserción (recién con la sesión establecida, tras el handshake). Antes
+    // se emitía acá, antes de registrar y fuera de todo lock: una reconexión del mismo
+    // escritorio podía colar su «conectado» entre el «desconectado» de la sesión saliente
+    // y su baja de la tabla, dejando la interfaz en «desconectado» con una sesión viva
+    // (#28). Serializar los dos avisos bajo el lock de la tabla cierra esa carrera.
     let _session = SessionGuard::register(
         state.sessions.clone(),
         state.screencast.clone(),
         session_id,
+        device_id.clone(),
         out_tx.clone(),
-        Some((app.clone(), device_id.clone())),
+        Some(app.clone()),
     );
 
     // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
@@ -586,38 +586,63 @@ pub(crate) struct ScreencastStatePayload {
     message: Option<String>,
 }
 
+/// Una sesión de sincronización viva: su emisor saliente y el `device_id` del
+/// escritorio con el que está. El `device_id` se guarda para que la tabla sepa
+/// cuántas sesiones hay de un mismo escritorio: una recarga del webview puede dejar
+/// dos sesiones vivas del mismo `device_id`, y el estado «desconectado» no se debe
+/// avisar hasta que caiga la última (ver [`SessionTable::remove`]).
+struct LiveSession {
+    out: mpsc::Sender<Message>,
+    device_id: String,
+}
+
 /// Las sesiones de sincronización vivas y cuál es la actual, con su emisor saliente.
 /// Los comandos de segunda pantalla toman el emisor de la sesión actual para pedir o
 /// cortar un flujo. Reemplaza al slot único de emisor: al caerse una sesión se
 /// remueve SÓLO la suya, y si era la actual se elige otra viva en vez de dejar el
 /// canal sin destino mientras quede alguna en pie. Se comparte por [`ChannelState`].
+///
+/// Además es **consciente del `device_id`**: lleva cuántas sesiones vivas hay por
+/// escritorio para no avisar «desconectado» mientras quede otra del mismo escritorio
+/// (#28).
 #[derive(Default)]
 pub(crate) struct SessionTable {
-    live: HashMap<SessionId, mpsc::Sender<Message>>,
+    live: HashMap<SessionId, LiveSession>,
     current: Option<SessionId>,
 }
 
 impl SessionTable {
-    /// Anota una sesión viva y la deja como actual: la última en conectar es el
-    /// destino por omisión de la segunda pantalla.
-    fn register(&mut self, id: SessionId, out: mpsc::Sender<Message>) {
-        self.live.insert(id, out);
+    /// Anota una sesión viva —con el escritorio al que pertenece— y la deja como
+    /// actual: la última en conectar es el destino por omisión de la segunda pantalla.
+    fn register(&mut self, id: SessionId, device_id: String, out: mpsc::Sender<Message>) {
+        self.live.insert(id, LiveSession { out, device_id });
         self.current = Some(id);
     }
 
     /// Remueve una sesión que se cayó. Si era la actual, elige otra viva (cualquiera)
     /// para no dejar los comandos sin destino mientras quede alguna en pie.
-    fn remove(&mut self, id: SessionId) {
-        self.live.remove(&id);
-        if self.current == Some(id) {
-            self.current = self.live.keys().next().copied();
+    ///
+    /// Devuelve `true` cuando con esta baja el conteo de sesiones vivas del mismo
+    /// `device_id` llegó a cero —el escritorio quedó realmente desconectado— y `false`
+    /// si queda otra sesión suya viva (o si la sesión no estaba en la tabla). El guard
+    /// usa ese veredicto para emitir `connected: false` SÓLO cuando el escritorio ya no
+    /// tiene ninguna sesión, y no cuando se cae una de dos del mismo escritorio (#28).
+    fn remove(&mut self, id: SessionId) -> bool {
+        match self.live.remove(&id) {
+            Some(gone) => {
+                if self.current == Some(id) {
+                    self.current = self.live.keys().next().copied();
+                }
+                !self.live.values().any(|s| s.device_id == gone.device_id)
+            }
+            None => false,
         }
     }
 
     /// La sesión actual y un clon de su emisor, si hay alguna viva.
     fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         let id = self.current?;
-        self.live.get(&id).map(|out| (id, out.clone()))
+        self.live.get(&id).map(|s| (id, s.out.clone()))
     }
 }
 
@@ -637,31 +662,65 @@ struct SessionGuard {
     sessions: Arc<Mutex<SessionTable>>,
     screencast: Arc<ScreencastManager>,
     id: SessionId,
-    /// Con qué avisarle a la interfaz al soltarse: el `AppHandle` y el `device_id`
-    /// para el evento [`SYNC_STATUS`] «desconectado». `None` en las pruebas, que
-    /// ejercen sólo la limpieza de las estructuras (el núcleo del bug) sin una app.
-    notify: Option<(AppHandle, String)>,
+    /// El escritorio de esta sesión. Va en el guard —no sólo en `notify`— para que la
+    /// tabla lo registre y sepa contar sesiones por escritorio incluso en las pruebas,
+    /// que corren con `notify: None`.
+    device_id: String,
+    /// El `AppHandle` con el que avisarle a la interfaz al soltarse (el evento
+    /// [`SYNC_STATUS`] «desconectado» y los de segunda pantalla). `None` en las pruebas,
+    /// que ejercen sólo la limpieza de las estructuras (el núcleo del bug) sin una app.
+    notify: Option<AppHandle>,
 }
 
 impl SessionGuard {
-    /// Anota el emisor de la sesión en la tabla y devuelve el guard que la limpiará al
-    /// salir de alcance. El candado envenenado se saltea igual que en el resto del
-    /// canal: la sesión simplemente no se publica.
+    /// Anota el emisor de la sesión en la tabla —con su `device_id`— y devuelve el guard
+    /// que la limpiará al salir de alcance. El candado envenenado se saltea igual que en
+    /// el resto del canal: la sesión simplemente no se publica.
+    ///
+    /// Avisa «conectado» a la interfaz **bajo el mismo lock de la tabla** que la
+    /// inserción, para que el estado conectado/desconectado quede serializado con las
+    /// altas y bajas: una reconexión del mismo escritorio no puede intercalar su
+    /// «conectado» con el «desconectado» de la sesión saliente (#28).
     fn register(
         sessions: Arc<Mutex<SessionTable>>,
         screencast: Arc<ScreencastManager>,
         id: SessionId,
+        device_id: String,
         out: mpsc::Sender<Message>,
-        notify: Option<(AppHandle, String)>,
+        notify: Option<AppHandle>,
     ) -> Self {
         if let Ok(mut table) = sessions.lock() {
-            table.register(id, out);
+            table.register(id, device_id.clone(), out);
+            if let Some(app) = &notify {
+                let _ = app.emit(
+                    SYNC_STATUS,
+                    SyncStatusPayload {
+                        device_id: device_id.clone(),
+                        connected: true,
+                    },
+                );
+            }
         }
         SessionGuard {
             sessions,
             screencast,
             id,
+            device_id,
             notify,
+        }
+    }
+
+    /// Avisa «desconectado» a la interfaz, si hay con qué. Lo llama el `Drop` cuando la
+    /// baja de esta sesión dejó al escritorio sin ninguna viva.
+    fn emit_disconnected(&self) {
+        if let Some(app) = &self.notify {
+            let _ = app.emit(
+                SYNC_STATUS,
+                SyncStatusPayload {
+                    device_id: self.device_id.clone(),
+                    connected: false,
+                },
+            );
         }
     }
 }
@@ -674,7 +733,7 @@ impl Drop for SessionGuard {
         // congelado ni esperando para siempre un arranque que ya no llega. Los de otra
         // sesión viva quedan intactos.
         let cleanup = self.screencast.abort_session(self.id);
-        if let Some((app, _)) = &self.notify {
+        if let Some(app) = &self.notify {
             for id in cleanup.streams {
                 emit_state(
                     app,
@@ -694,18 +753,25 @@ impl Drop for SessionGuard {
                 );
             }
         }
-        // Retirar el emisor de la tabla. Si era la actual, `remove` elige otra viva.
-        if let Ok(mut table) = self.sessions.lock() {
-            table.remove(self.id);
-        }
-        if let Some((app, device_id)) = &self.notify {
-            let _ = app.emit(
-                SYNC_STATUS,
-                SyncStatusPayload {
-                    device_id: device_id.clone(),
-                    connected: false,
-                },
-            );
+        // Retirar el emisor de la tabla y, si con esta baja el escritorio quedó sin
+        // ninguna sesión viva, avisar «desconectado» **bajo el mismo lock** que la baja.
+        // Serializar el aviso con la mutación de la tabla cierra la carrera con una
+        // reconexión del mismo escritorio: ésta emite «conectado» también bajo el lock, al
+        // registrarse, así que los dos avisos no pueden intercalarse —gane quien gane el
+        // lock, el estado final coincide con las sesiones vivas— (#28). Sólo se avisa
+        // cuando no quedó otra viva del mismo `device_id`: tras una recarga del webview
+        // pueden coexistir dos sesiones de un escritorio, y la caída de una no debe
+        // marcarlo desconectado mientras la otra siga en pie. El lock de la tabla se toma
+        // y se suelta aparte del de screencast (más arriba): no se anidan.
+        match self.sessions.lock() {
+            Ok(mut table) => {
+                if table.remove(self.id) {
+                    self.emit_disconnected();
+                }
+            }
+            // Candado envenenado: no se pudo consultar la tabla. Se avisa igual
+            // «desconectado» para no dejar la interfaz pegada en «conectado».
+            Err(_) => self.emit_disconnected(),
         }
     }
 }
@@ -1223,8 +1289,8 @@ mod tests {
     #[test]
     fn al_caerse_la_sesion_actual_se_elige_otra_viva_como_actual() {
         let mut tabla = SessionTable::default();
-        tabla.register(1, emisor());
-        tabla.register(2, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
         assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
 
         tabla.remove(2);
@@ -1235,8 +1301,8 @@ mod tests {
     #[test]
     fn caerse_una_sesion_que_no_es_la_actual_no_mueve_la_actual() {
         let mut tabla = SessionTable::default();
-        tabla.register(1, emisor());
-        tabla.register(2, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
 
         tabla.remove(1);
 
@@ -1247,9 +1313,38 @@ mod tests {
     fn sin_sesiones_vivas_no_hay_sesion_actual() {
         let mut tabla = SessionTable::default();
         assert!(tabla.current().is_none());
-        tabla.register(1, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
         tabla.remove(1);
         assert!(tabla.current().is_none());
+    }
+
+    #[test]
+    fn caerse_una_de_dos_sesiones_del_mismo_escritorio_no_lo_marca_desconectado() {
+        // Tras recargar el webview coexisten dos sesiones del mismo escritorio.
+        let mut tabla = SessionTable::default();
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-a".into(), emisor());
+
+        assert!(
+            !tabla.remove(1),
+            "queda otra sesión viva del mismo escritorio: no se debe avisar desconectado"
+        );
+        assert!(
+            tabla.remove(2),
+            "cayó la última sesión del escritorio: se debe avisar desconectado"
+        );
+    }
+
+    #[test]
+    fn el_conteo_de_sesiones_es_por_escritorio_y_no_global() {
+        let mut tabla = SessionTable::default();
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
+
+        assert!(
+            tabla.remove(1),
+            "esc-a quedó sin sesiones aunque esc-b siga viva"
+        );
     }
 
     #[tokio::test]
@@ -1262,8 +1357,14 @@ mod tests {
 
         // Cuerpo de `sync_connect` posterior a `register`: nunca termina solo.
         let cuerpo = {
-            let guard =
-                SessionGuard::register(sessions.clone(), screencast.clone(), 1, emisor(), None);
+            let guard = SessionGuard::register(
+                sessions.clone(),
+                screencast.clone(),
+                1,
+                "esc-a".into(),
+                emisor(),
+                None,
+            );
             async move {
                 let _guard = guard;
                 std::future::pending::<()>().await;
