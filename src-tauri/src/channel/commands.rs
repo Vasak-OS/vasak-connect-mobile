@@ -6,7 +6,7 @@
 //! `commands.rs`. La lógica que SÍ se prueba vive en los otros módulos del canal
 //! (framing, pareo, identidad, almacén, descubrimiento) y en `super`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -21,8 +21,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
 use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
 use vasak_connect_protocol::wire::{
-    DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec, ScreencastRequest,
-    PROTOCOL_VERSION, SERVICE_TYPE,
+    Capability, DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec,
+    ScreencastRequest, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 
 use super::identity::{self, Identity};
@@ -199,7 +199,9 @@ async fn pair_request(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        capabilities: Default::default(),
+        // El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por
+        // capacidad, así que sin anunciarla le rechazaría la entrada del KVM.
+        capabilities: BTreeSet::from([Capability::Input]),
     };
 
     let (confirm_tx, confirm_rx) = oneshot::channel::<bool>();
@@ -392,6 +394,11 @@ async fn paired_peers(app: AppHandle) -> Result<Vec<PairedPeer>, String> {
 struct SyncStatusPayload {
     device_id: String,
     connected: bool,
+    /// ¿El escritorio soporta KVM? Sale de la capacidad `Input` que anunció en su
+    /// `Hello` (ver [`sync::handshake`]). La interfaz lo usa para habilitar o mostrar
+    /// «no disponible» el touchpad. Al desconectar viaja en `false`: sin sesión no hay
+    /// KVM que ofrecer.
+    kvm_available: bool,
 }
 
 /// El portapapeles real del teléfono, para que [`sync::run_loop`] sincronice sin
@@ -463,7 +470,9 @@ async fn sync_connect(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        capabilities: Default::default(),
+        // El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por
+        // capacidad, así que sin anunciarla le rechazaría la entrada del KVM.
+        capabilities: BTreeSet::from([Capability::Input]),
     };
 
     // Con tope de tiempo: un escritorio que acepta el TCP pero no completa el TLS no
@@ -485,8 +494,9 @@ async fn sync_connect(
     );
 
     // Establecer la sesión (pinning + Hello, con tope de tiempo). Si falla, se vuelve
-    // sin avisar «conectado»: la interfaz no muestra un estado falso.
-    sync::handshake(&peer_fingerprint, &pinned, &own, &mut in_rx, &out_tx)
+    // sin avisar «conectado»: la interfaz no muestra un estado falso. Devuelve si el
+    // escritorio anunció la capacidad `Input` (soporta KVM), para gatear el touchpad.
+    let kvm_available = sync::handshake(&peer_fingerprint, &pinned, &own, &mut in_rx, &out_tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -496,6 +506,7 @@ async fn sync_connect(
         SyncStatusPayload {
             device_id: device_id.clone(),
             connected: true,
+            kvm_available,
         },
     );
     // Id único de esta sesión: marca su emisor y sus lectores de segunda pantalla para
@@ -585,6 +596,8 @@ async fn sync_connect(
         SyncStatusPayload {
             device_id,
             connected: false,
+            // Sin sesión no hay KVM: la interfaz esconde el touchpad al desconectar.
+            kvm_available: false,
         },
     );
     result.map_err(|e| e.to_string())
