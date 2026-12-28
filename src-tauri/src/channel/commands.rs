@@ -487,14 +487,6 @@ async fn sync_connect(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Recién con la sesión establecida se avisa «conectado».
-    let _ = app.emit(
-        SYNC_STATUS,
-        SyncStatusPayload {
-            device_id: device_id.clone(),
-            connected: true,
-        },
-    );
     // Id único de esta sesión: marca su emisor y sus lectores de segunda pantalla para
     // que, al cortarse, se limpien SÓLO sus recursos. Antes, caerse cualquier sesión
     // abortaba todos los lectores y borraba el emisor publicado, que podía ser el de
@@ -508,6 +500,13 @@ async fn sync_connect(
     // los lectores de segunda pantalla de esta sesión y se avise «desconectado». Antes
     // esa limpieza era una sentencia al final, que no corría si la future se cancelaba
     // o paniqueaba después de registrar, dejando una entrada stale en `live` (#26).
+    //
+    // El aviso «conectado» lo emite ahora el propio `register`, bajo el mismo lock de la
+    // tabla que la inserción (recién con la sesión establecida, tras el handshake). Antes
+    // se emitía acá, antes de registrar y fuera de todo lock: una reconexión del mismo
+    // escritorio podía colar su «conectado» entre el «desconectado» de la sesión saliente
+    // y su baja de la tabla, dejando la interfaz en «desconectado» con una sesión viva
+    // (#28). Serializar los dos avisos bajo el lock de la tabla cierra esa carrera.
     let _session = SessionGuard::register(
         state.sessions.clone(),
         state.screencast.clone(),
@@ -677,6 +676,11 @@ impl SessionGuard {
     /// Anota el emisor de la sesión en la tabla —con su `device_id`— y devuelve el guard
     /// que la limpiará al salir de alcance. El candado envenenado se saltea igual que en
     /// el resto del canal: la sesión simplemente no se publica.
+    ///
+    /// Avisa «conectado» a la interfaz **bajo el mismo lock de la tabla** que la
+    /// inserción, para que el estado conectado/desconectado quede serializado con las
+    /// altas y bajas: una reconexión del mismo escritorio no puede intercalar su
+    /// «conectado» con el «desconectado» de la sesión saliente (#28).
     fn register(
         sessions: Arc<Mutex<SessionTable>>,
         screencast: Arc<ScreencastManager>,
@@ -687,6 +691,15 @@ impl SessionGuard {
     ) -> Self {
         if let Ok(mut table) = sessions.lock() {
             table.register(id, device_id.clone(), out);
+            if let Some(app) = &notify {
+                let _ = app.emit(
+                    SYNC_STATUS,
+                    SyncStatusPayload {
+                        device_id: device_id.clone(),
+                        connected: true,
+                    },
+                );
+            }
         }
         SessionGuard {
             sessions,
@@ -694,6 +707,20 @@ impl SessionGuard {
             id,
             device_id,
             notify,
+        }
+    }
+
+    /// Avisa «desconectado» a la interfaz, si hay con qué. Lo llama el `Drop` cuando la
+    /// baja de esta sesión dejó al escritorio sin ninguna viva.
+    fn emit_disconnected(&self) {
+        if let Some(app) = &self.notify {
+            let _ = app.emit(
+                SYNC_STATUS,
+                SyncStatusPayload {
+                    device_id: self.device_id.clone(),
+                    connected: false,
+                },
+            );
         }
     }
 }
@@ -726,29 +753,25 @@ impl Drop for SessionGuard {
                 );
             }
         }
-        // Retirar el emisor de la tabla. Si era la actual, `remove` elige otra viva, y
-        // devuelve si con esta baja el escritorio quedó sin ninguna sesión viva. Si el
-        // candado está envenenado no se puede consultar la tabla: se avisa igual
-        // «desconectado», para no dejar la interfaz pegada en «conectado». El lock de la
-        // tabla se toma y se suelta aparte del de screencast (más arriba): no se anidan.
-        let device_disconnected = match self.sessions.lock() {
-            Ok(mut table) => table.remove(self.id),
-            Err(_) => true,
-        };
-        // Avisar «desconectado» SÓLO si no quedó otra sesión viva del mismo escritorio:
-        // tras una recarga del webview pueden coexistir dos sesiones del mismo
-        // `device_id`, y la caída de una no debe marcar el escritorio como desconectado
-        // mientras la otra siga en pie (#28).
-        if device_disconnected {
-            if let Some(app) = &self.notify {
-                let _ = app.emit(
-                    SYNC_STATUS,
-                    SyncStatusPayload {
-                        device_id: self.device_id.clone(),
-                        connected: false,
-                    },
-                );
+        // Retirar el emisor de la tabla y, si con esta baja el escritorio quedó sin
+        // ninguna sesión viva, avisar «desconectado» **bajo el mismo lock** que la baja.
+        // Serializar el aviso con la mutación de la tabla cierra la carrera con una
+        // reconexión del mismo escritorio: ésta emite «conectado» también bajo el lock, al
+        // registrarse, así que los dos avisos no pueden intercalarse —gane quien gane el
+        // lock, el estado final coincide con las sesiones vivas— (#28). Sólo se avisa
+        // cuando no quedó otra viva del mismo `device_id`: tras una recarga del webview
+        // pueden coexistir dos sesiones de un escritorio, y la caída de una no debe
+        // marcarlo desconectado mientras la otra siga en pie. El lock de la tabla se toma
+        // y se suelta aparte del de screencast (más arriba): no se anidan.
+        match self.sessions.lock() {
+            Ok(mut table) => {
+                if table.remove(self.id) {
+                    self.emit_disconnected();
+                }
             }
+            // Candado envenenado: no se pudo consultar la tabla. Se avisa igual
+            // «desconectado» para no dejar la interfaz pegada en «conectado».
+            Err(_) => self.emit_disconnected(),
         }
     }
 }
