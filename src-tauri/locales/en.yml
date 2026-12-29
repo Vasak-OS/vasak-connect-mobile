@@ -44,6 +44,9 @@ touchpad:
   leftClick: Left click
   rightClick: Right click
   noConnection: Not connected to the desktop. Pair and connect a desktop from Home.
+  unavailableTitle: Touchpad unavailable
+  unavailable: This desktop does not support remote input (KVM), so the touchpad is not available. Try updating VasakOS on the PC.
+  noSessionTitle: Not connected
 segundaPantalla:
   titulo: Second screen
   descripcion: Use the phone as an extended display for the desktop.

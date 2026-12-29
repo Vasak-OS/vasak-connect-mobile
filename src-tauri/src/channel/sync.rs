@@ -21,7 +21,7 @@ use vasak_connect_protocol::pure::{
     accept_incoming_clipboard, evaluate_peer_cert, keepalive_exhausted, verify_hello,
     TrustDecision, MAX_FRAME,
 };
-use vasak_connect_protocol::wire::{encode, Message, PeerInfo};
+use vasak_connect_protocol::wire::{encode, Capability, Message, PeerInfo};
 
 use super::screencast::{ScreencastSink, ScreencastStream};
 use super::transport::SessionError;
@@ -106,16 +106,27 @@ impl From<SessionError> for SyncError {
     }
 }
 
+/// ¿El escritorio soporta KVM? Se decide por la capacidad [`Capability::Input`] que
+/// anunció en su `Hello`, no por la versión del protocolo: la entrada se negocia por
+/// acuerdo de capacidades, así que dos puntas de igual versión pueden diferir en si
+/// la ofrecen (ver [`Capability`]). Soportarla es sólo **disponibilidad**; inyectar
+/// de verdad sigue pasando por el pareo y el permiso del daemon.
+fn desktop_supports_kvm(info: &PeerInfo) -> bool {
+    info.capabilities.contains(&Capability::Input)
+}
+
 /// Establece la sesión: verifica que el certificado sea el fijado al parear
 /// (pinning), presenta el teléfono y recibe el `Hello` del escritorio —con tope de
-/// tiempo— validándolo. `Ok` significa sesión establecida y lista para el keepalive.
+/// tiempo— validándolo. `Ok(kvm)` significa sesión establecida y lista para el
+/// keepalive; `kvm` es si el escritorio anunció la capacidad `Input` (soporta KVM),
+/// para que la interfaz gatee el touchpad.
 pub async fn handshake(
     peer_fingerprint: &str,
     pinned: &str,
     own: &PeerInfo,
     incoming: &mut mpsc::Receiver<Result<Message, SessionError>>,
     outgoing: &mpsc::Sender<Message>,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     // El certificado tiene que ser el fijado al parear. Un par pareado que presenta
     // otra huella se rechaza (señal de suplantación o de identidad rotada).
     if evaluate_peer_cert(peer_fingerprint, Some(pinned)) != TrustDecision::Trusted {
@@ -135,14 +146,12 @@ pub async fn handshake(
         Message::Hello(info) => {
             verify_hello(&info, peer_fingerprint)
                 .map_err(|e| SyncError::Handshake(e.to_string()))?;
+            Ok(desktop_supports_kvm(&info))
         }
-        other => {
-            return Err(SyncError::Handshake(format!(
-                "se esperaba Hello, llegó {other:?}"
-            )))
-        }
+        other => Err(SyncError::Handshake(format!(
+            "se esperaba Hello, llegó {other:?}"
+        ))),
     }
-    Ok(())
 }
 
 /// Mantiene viva la sesión ya establecida con `Ping`/`Pong` y sincroniza el
@@ -378,6 +387,57 @@ mod tests {
             fingerprint: fingerprint.to_string(),
             capabilities: Default::default(),
         }
+    }
+
+    fn desktop(fingerprint: &str, capabilities: &[Capability]) -> PeerInfo {
+        PeerInfo {
+            kind: DeviceKind::Desktop,
+            capabilities: capabilities.iter().copied().collect(),
+            ..info(fingerprint)
+        }
+    }
+
+    #[test]
+    fn un_escritorio_que_anuncia_input_soporta_kvm() {
+        assert!(desktop_supports_kvm(&desktop(
+            "DE:SK",
+            &[Capability::Input]
+        )));
+    }
+
+    #[test]
+    fn un_escritorio_sin_input_no_soporta_kvm() {
+        assert!(!desktop_supports_kvm(&desktop("DE:SK", &[])));
+    }
+
+    #[tokio::test]
+    async fn el_handshake_informa_que_el_escritorio_soporta_kvm_si_anuncia_input() {
+        let fp = "DE:SK";
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
+        let (from_run_tx, _from) = mpsc::channel::<Message>(4);
+        to_run_tx
+            .send(Ok(Message::Hello(desktop(fp, &[Capability::Input]))))
+            .await
+            .unwrap();
+        let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
+            .await
+            .unwrap();
+        assert!(kvm);
+    }
+
+    #[tokio::test]
+    async fn el_handshake_informa_que_el_escritorio_no_soporta_kvm_sin_input() {
+        let fp = "DE:SK";
+        let (to_run_tx, mut to_run_rx) = mpsc::channel::<Result<Message, SessionError>>(4);
+        let (from_run_tx, _from) = mpsc::channel::<Message>(4);
+        to_run_tx
+            .send(Ok(Message::Hello(desktop(fp, &[]))))
+            .await
+            .unwrap();
+        let kvm = handshake(fp, fp, &info("PH:ON:E"), &mut to_run_rx, &from_run_tx)
+            .await
+            .unwrap();
+        assert!(!kvm);
     }
 
     #[tokio::test]

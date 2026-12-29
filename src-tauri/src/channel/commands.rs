@@ -6,7 +6,7 @@
 //! `commands.rs`. La lógica que SÍ se prueba vive en los otros módulos del canal
 //! (framing, pareo, identidad, almacén, descubrimiento) y en `super`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -21,8 +21,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
 use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
 use vasak_connect_protocol::wire::{
-    DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec, ScreencastRequest,
-    PROTOCOL_VERSION, SERVICE_TYPE,
+    Capability, DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec,
+    ScreencastRequest, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 
 use super::identity::{self, Identity};
@@ -140,6 +140,15 @@ async fn identity_for(
     Ok(id)
 }
 
+/// Las capacidades que anuncia este teléfono en su `PeerInfo`. Fuente única del
+/// conjunto, usada en el pareo y en la reconexión para sincronizar.
+///
+/// El teléfono anuncia `Input`: el escritorio gatea `Message::Input` por capacidad,
+/// así que sin anunciarla le rechazaría la entrada del KVM.
+fn phone_capabilities() -> BTreeSet<Capability> {
+    BTreeSet::from([Capability::Input])
+}
+
 /// Libera el pareo en curso (guardia + canal de confirmación). Se llama al terminar
 /// y en cualquier salida temprana después de haberlo reservado.
 fn release_pairing(state: &State<'_, ChannelState>) {
@@ -199,7 +208,7 @@ async fn pair_request(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        capabilities: Default::default(),
+        capabilities: phone_capabilities(),
     };
 
     let (confirm_tx, confirm_rx) = oneshot::channel::<bool>();
@@ -392,6 +401,12 @@ async fn paired_peers(app: AppHandle) -> Result<Vec<PairedPeer>, String> {
 struct SyncStatusPayload {
     device_id: String,
     connected: bool,
+    /// ¿El escritorio soporta KVM? Sale de la capacidad `Input` que anunció en su
+    /// `Hello` (ver [`sync::handshake`]). La interfaz lo usa para habilitar o mostrar
+    /// «no disponible» el touchpad. Al desconectar viaja en `false`; la interfaz lo tipa
+    /// como opcional (`kvm_available?`) por robustez: si llegara ausente, se trata como
+    /// sin KVM, porque sin sesión no hay KVM que ofrecer.
+    kvm_available: bool,
 }
 
 /// El portapapeles real del teléfono, para que [`sync::run_loop`] sincronice sin
@@ -463,7 +478,7 @@ async fn sync_connect(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
-        capabilities: Default::default(),
+        capabilities: phone_capabilities(),
     };
 
     // Con tope de tiempo: un escritorio que acepta el TCP pero no completa el TLS no
@@ -485,8 +500,9 @@ async fn sync_connect(
     );
 
     // Establecer la sesión (pinning + Hello, con tope de tiempo). Si falla, se vuelve
-    // sin avisar «conectado»: la interfaz no muestra un estado falso.
-    sync::handshake(&peer_fingerprint, &pinned, &own, &mut in_rx, &out_tx)
+    // sin avisar «conectado»: la interfaz no muestra un estado falso. Devuelve si el
+    // escritorio anunció la capacidad `Input` (soporta KVM), para gatear el touchpad.
+    let kvm_available = sync::handshake(&peer_fingerprint, &pinned, &own, &mut in_rx, &out_tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -515,6 +531,7 @@ async fn sync_connect(
         state.screencast.clone(),
         session_id,
         device_id.clone(),
+        kvm_available,
         out_tx.clone(),
         Some(app.clone()),
     );
@@ -728,6 +745,10 @@ impl SessionTable {
     /// puede salir y dejar su canal cerrado antes de que `remove` corra (hasta el
     /// próximo keepalive de `run_loop`), y encolar ahí daría `Dropped` habiendo otra
     /// sesión viva. No muta `current` (eso es tarea de `remove`): sólo elige destino.
+    // NOTA(#25): la selección es ciega a la capacidad Input. Con dos escritorios
+    // conectados (uno con KVM, otro sin), puede elegir el escritorio sin Input, que
+    // rechaza la entrada (la UI ofrece el touchpad porque alguna sesión tiene KVM). El
+    // ruteo capability-aware / la selección explícita de escritorio se trackean en #25.
     fn current_live(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         if let Some((id, out)) = self.current() {
             if !out.is_closed() {
@@ -782,6 +803,7 @@ impl SessionGuard {
         screencast: Arc<ScreencastManager>,
         id: SessionId,
         device_id: String,
+        kvm_available: bool,
         out: mpsc::Sender<Message>,
         notify: Option<AppHandle>,
     ) -> Self {
@@ -793,6 +815,9 @@ impl SessionGuard {
                     SyncStatusPayload {
                         device_id: device_id.clone(),
                         connected: true,
+                        // Si el escritorio anunció la capacidad `Input`, la interfaz
+                        // habilita el touchpad; si no, lo muestra «no disponible».
+                        kvm_available,
                     },
                 );
             }
@@ -815,6 +840,8 @@ impl SessionGuard {
                 SyncStatusPayload {
                     device_id: self.device_id.clone(),
                     connected: false,
+                    // Sin sesión no hay KVM: la interfaz esconde el touchpad al desconectar.
+                    kvm_available: false,
                 },
             );
         }
@@ -1579,6 +1606,11 @@ mod pointer_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn el_telefono_anuncia_el_control_de_entrada() {
+        assert!(phone_capabilities().contains(&Capability::Input));
+    }
+
     /// Un lector que nunca termina solo: sólo sale si lo abortan.
     fn lector_colgado() -> tauri::async_runtime::JoinHandle<()> {
         tauri::async_runtime::spawn(std::future::pending::<()>())
@@ -1710,6 +1742,7 @@ mod tests {
                 screencast.clone(),
                 1,
                 "esc-a".into(),
+                false,
                 emisor(),
                 None,
             );
