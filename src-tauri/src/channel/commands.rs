@@ -909,11 +909,15 @@ struct SessionCleanup {
     requests: Vec<String>,
 }
 
-/// El lector de un flujo abierto: su `JoinHandle` y la sesión que lo abrió, para
-/// cortar sólo los de una sesión que se cae.
+/// El lector de un flujo abierto: su `JoinHandle`, la sesión que lo abrió —para
+/// cortar sólo los de una sesión que se cae— y el `request_id` del pedido que lo
+/// originó, para que `second_screen_stop(request_id)` lo aborte aunque el mapa lo
+/// indexe por su id de flujo (el único id que el front conserva cuando el pedido ya
+/// venció).
 struct StreamReader {
     session: SessionId,
     handle: tauri::async_runtime::JoinHandle<()>,
+    request_id: String,
 }
 
 /// El registro de la segunda pantalla: los flujos abiertos y los pedidos de arranque
@@ -936,19 +940,39 @@ struct ScreencastState {
 }
 
 impl ScreencastManager {
-    /// Anota el lector de un flujo, marcado con su sesión dueña. Si ya había uno con
-    /// ese id (un reofrecimiento), se aborta el viejo antes de reemplazarlo: nunca
+    /// Consume el pedido armado de `session` identificado por `request_id` y, bajo el
+    /// MISMO lock, anota el lector del flujo que abrió. Devuelve `true` si el pedido
+    /// seguía armado (handoff exitoso); `false` si ya no estaba —`second_screen_stop`
+    /// lo desarmó mientras el lector arrancaba—, en cuyo caso aborta el lector naciente
+    /// y no anota nada, para no dejar un lector huérfano que el corte ya no alcanza.
+    /// Consumir y anotar en un solo lock cierra la ventana entre ambos: en todo
+    /// instante el pedido está armado (y el corte lo desarma) o su lector está anotado
+    /// (y el corte lo aborta por su `request_id`). Si ya había un lector con ese id de
+    /// flujo (un reofrecimiento), se aborta el viejo antes de reemplazarlo: nunca
     /// quedan dos leyendo el mismo.
-    fn register(
+    fn register_armed(
         &self,
-        id: String,
+        request_id: &str,
         session: SessionId,
+        stream_id: String,
         handle: tauri::async_runtime::JoinHandle<()>,
-    ) {
+    ) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = st.streams.insert(id, StreamReader { session, handle }) {
+        if st.armed.remove(request_id).is_none() {
+            handle.abort();
+            return false;
+        }
+        if let Some(old) = st.streams.insert(
+            stream_id,
+            StreamReader {
+                session,
+                handle,
+                request_id: request_id.to_string(),
+            },
+        ) {
             old.handle.abort();
         }
+        true
     }
 
     /// Saca del mapa el lector de un flujo que terminó solo (EOF o error), sin
@@ -963,22 +987,26 @@ impl ScreencastManager {
             .remove(id);
     }
 
-    /// Aborta el lector del flujo con este id, si lo hay. Devuelve `true` si había
-    /// uno en el mapa.
-    fn abort(&self, id: &str) -> bool {
-        let reader = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .streams
-            .remove(id);
-        match reader {
-            Some(reader) => {
-                reader.handle.abort();
-                true
-            }
-            None => false,
-        }
+    /// Aborta el lector cortado por `key`, si lo hay. `key` puede ser el id de flujo
+    /// —lo conoce el front cuando el flujo llegó a `active`— o el `request_id` del
+    /// pedido que lo abrió: cuando la oferta se consumió después de que el front venció
+    /// el pedido, el lector quedó anotado por su id de flujo y el `request_id` es el
+    /// único id que el front conserva para cortarlo. Devuelve el id de flujo real que
+    /// cortó —para avisarle al escritorio por el id que él conoce— o `None` si no había
+    /// ninguno.
+    fn abort(&self, key: &str) -> Option<String> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let stream_id = if st.streams.contains_key(key) {
+            key.to_string()
+        } else {
+            st.streams
+                .iter()
+                .find(|(_, r)| r.request_id == key)
+                .map(|(id, _)| id.clone())?
+        };
+        let reader = st.streams.remove(&stream_id)?;
+        reader.handle.abort();
+        Some(stream_id)
     }
 
     /// Arma un pedido de arranque para una sesión: lo registra para reconocer la
@@ -1003,18 +1031,19 @@ impl ScreencastManager {
             .is_some()
     }
 
-    /// Consume el pedido armado de una sesión al llegar su oferta y devuelve su
-    /// `request_id`. `None` si no había pedido armado: la oferta es tardía (el pedido
-    /// se canceló) y el llamador la descarta.
-    fn take_armed(&self, session: SessionId) -> Option<String> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = st
+    /// Busca el `request_id` del pedido armado de una sesión SIN consumirlo, para que
+    /// el sumidero conozca el pedido antes de arrancar el lector y lo consuma recién al
+    /// anotarlo —atómicamente, en [`ScreencastManager::register_armed`]—. `None` si no
+    /// hay pedido armado: la oferta es tardía (el pedido se canceló) y el llamador la
+    /// descarta.
+    fn peek_armed(&self, session: SessionId) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .armed
             .iter()
             .find(|(_, &s)| s == session)
-            .map(|(k, _)| k.clone())?;
-        st.armed.remove(&key);
-        Some(key)
+            .map(|(k, _)| k.clone())
     }
 
     /// Limpia los recursos de una sesión que se cayó: aborta sus lectores que sigan
@@ -1073,7 +1102,7 @@ impl ScreencastSink for SessionScreencast {
         // le pide al escritorio que corte, en vez de pintar algo que la persona ya no
         // espera. El `request_id` recuperado se arrastra a los eventos para que el
         // front confirme que el flujo es el de SU pedido.
-        let request_id = match self.manager.take_armed(self.session) {
+        let request_id = match self.manager.peek_armed(self.session) {
             Some(request_id) => request_id,
             None => {
                 let out = self.out.clone();
@@ -1088,6 +1117,9 @@ impl ScreencastSink for SessionScreencast {
         // `<img>`. Otro códec se informa como no soportado en vez de abrir un flujo
         // que no se podría mostrar (el enum tiene H264 reservado para más adelante).
         if stream.codec != ScreencastCodec::Mjpeg {
+            // No se abrirá flujo para este pedido: se consume el pedido armado (el
+            // `peek` no lo sacó) para no dejarlo colgado esperando una oferta válida.
+            self.manager.disarm(&request_id);
             emit_state(
                 &self.app,
                 &stream.id,
@@ -1116,13 +1148,28 @@ impl ScreencastSink for SessionScreencast {
             // cierres naturales se auto-remueven.
             manager.finish(&id);
         });
-        self.manager.register(stream.id, self.session, handle);
+        // Consumir el pedido armado y anotar el lector en un solo lock. Si el front
+        // venció el pedido y `second_screen_stop` lo desarmó mientras el lector
+        // arrancaba, `register_armed` ya abortó el lector naciente: se le pide al
+        // escritorio que corte el flujo y se sale, para no dejarlo transmitiendo una
+        // pantalla que el teléfono descartó.
+        if !self
+            .manager
+            .register_armed(&request_id, self.session, stream.id.clone(), handle)
+        {
+            let out = self.out.clone();
+            let id = stream.id;
+            tauri::async_runtime::spawn(async move {
+                let _ = out.send(Message::ScreencastStop { id }).await;
+            });
+        }
     }
 
     fn stop(&self, id: &str) {
         // Lo cortó el escritorio (`ScreencastStop`): se aborta el lector —que no
-        // correrá su cierre— y se avisa «inactivo» acá.
-        self.manager.abort(id);
+        // correrá su cierre— y se avisa «inactivo» acá. El escritorio manda su id de
+        // flujo, así que el abort lo encuentra directo.
+        let _ = self.manager.abort(id);
         emit_state(&self.app, id, None, false, None);
     }
 }
@@ -1259,20 +1306,24 @@ async fn second_screen_stop(
     id: String,
 ) -> Result<(), String> {
     // Cancelar un pedido pendiente con este id (si lo es) y cortar un flujo abierto
-    // con este id (si lo es): se intentan los dos, son no-ops si no aplican.
+    // con este id (si lo es): se intentan los dos, son no-ops si no aplican. `abort`
+    // resuelve `id` como id de flujo o como `request_id` de una oferta ya consumida y
+    // devuelve el id de flujo real que cortó.
     state.screencast.disarm(&id);
-    state.screencast.abort(&id);
-    emit_state(&app, &id, None, false, None);
+    let stream_id = state.screencast.abort(&id);
+    // Para avisarle al escritorio hay que usar el id de flujo real: el escritorio no
+    // conoce el `request_id`. Si se cortó un flujo, se usa su id; si no (pedido sin
+    // oferta), se usa el `id` tal cual —el escritorio lo ignora y una oferta tardía se
+    // descarta al llegar—.
+    let stop_id = stream_id.unwrap_or(id);
+    emit_state(&app, &stop_id, None, false, None);
     let out = {
         let table = state.sessions.lock().map_err(|_| "estado envenenado")?;
         table.current().map(|(_, out)| out)
     };
     if let Some(out) = out {
-        // Si `id` era un `request_id`, el escritorio no lo conoce y lo ignora; una
-        // oferta tardía que ya haya salido se descarta al llegar (no está armada) y
-        // ahí se le pide cortar por su id de flujo. Si la sesión ya se cayó, el flujo
-        // igual quedó cortado localmente.
-        let _ = out.send(Message::ScreencastStop { id }).await;
+        // Si la sesión ya se cayó, el flujo igual quedó cortado localmente.
+        let _ = out.send(Message::ScreencastStop { id: stop_id }).await;
     }
     Ok(())
 }
@@ -1616,6 +1667,21 @@ mod tests {
         tauri::async_runtime::spawn(std::future::pending::<()>())
     }
 
+    /// Anota un lector como lo hace el sumidero: arma el pedido y lo consume al registrar.
+    fn register_reader(
+        manager: &ScreencastManager,
+        stream_id: &str,
+        session: SessionId,
+        request_id: &str,
+        handle: tauri::async_runtime::JoinHandle<()>,
+    ) {
+        manager.arm(request_id.into(), session);
+        assert!(
+            manager.register_armed(request_id, session, stream_id.into(), handle),
+            "el pedido armado debía poder consumirse al anotar el lector"
+        );
+    }
+
     fn emisor() -> mpsc::Sender<Message> {
         mpsc::channel::<Message>(1).0
     }
@@ -1623,16 +1689,19 @@ mod tests {
     #[tokio::test]
     async fn caerse_una_sesion_no_aborta_el_lector_de_otra_sesion_viva() {
         let manager = ScreencastManager::default();
-        manager.register("flujo-a".into(), 1, lector_colgado());
-        manager.register("flujo-b".into(), 2, lector_colgado());
+        register_reader(&manager, "flujo-a", 1, "pedido-a", lector_colgado());
+        register_reader(&manager, "flujo-b", 2, "pedido-b", lector_colgado());
 
         let limpieza = manager.abort_session(1);
 
         assert_eq!(limpieza.streams, vec!["flujo-a".to_string()]);
         // El de B sigue registrado y vivo: se puede cortar por su id.
-        assert!(manager.abort("flujo-b"), "el lector de B se perdió");
+        assert!(
+            manager.abort("flujo-b").is_some(),
+            "el lector de B se perdió"
+        );
         // El de A ya se había sacado del mapa.
-        assert!(!manager.abort("flujo-a"));
+        assert!(manager.abort("flujo-a").is_none());
     }
 
     #[tokio::test]
@@ -1644,8 +1713,8 @@ mod tests {
         let limpieza = manager.abort_session(1);
 
         assert_eq!(limpieza.requests, vec!["pedido-a".to_string()]);
-        assert_eq!(manager.take_armed(2), Some("pedido-b".to_string()));
-        assert_eq!(manager.take_armed(1), None);
+        assert_eq!(manager.peek_armed(2), Some("pedido-b".to_string()));
+        assert_eq!(manager.peek_armed(1), None);
     }
 
     #[tokio::test]
@@ -1654,8 +1723,8 @@ mod tests {
         let (a, b) = (lector_colgado(), lector_colgado());
         // Se conservan los handles internos para mirar el estado de las tareas.
         let (tarea_a, tarea_b) = (a.inner().abort_handle(), b.inner().abort_handle());
-        manager.register("flujo-a".into(), 1, a);
-        manager.register("flujo-b".into(), 2, b);
+        register_reader(&manager, "flujo-a", 1, "pedido-a", a);
+        register_reader(&manager, "flujo-b", 2, "pedido-b", b);
 
         manager.abort_session(1);
         tokio::task::yield_now().await;
@@ -1664,6 +1733,120 @@ mod tests {
         assert!(tarea_a.is_finished(), "el lector de A debía abortarse");
         assert!(!tarea_b.is_finished(), "el lector de B no debía tocarse");
         manager.abort("flujo-b");
+    }
+
+    #[tokio::test]
+    async fn cortar_por_el_pedido_aborta_el_lector_anotado_bajo_otro_id_de_flujo() {
+        // Carrera de #19: la oferta se consumió (lector anotado por el id de flujo que
+        // puso el escritorio) y el front sólo conserva el `request_id` para cortar.
+        let manager = ScreencastManager::default();
+        let lector = lector_colgado();
+        let tarea = lector.inner().abort_handle();
+        register_reader(&manager, "flujo-xyz", 1, "pedido-1", lector);
+
+        assert_eq!(
+            manager.abort("pedido-1"),
+            Some("flujo-xyz".to_string()),
+            "cortar por request_id debía alcanzar al lector anotado por id de flujo"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            tarea.is_finished(),
+            "el lector quedó huérfano tras el corte"
+        );
+        assert!(
+            manager.abort("flujo-xyz").is_none(),
+            "el lector ya no debía estar anotado"
+        );
+    }
+
+    #[tokio::test]
+    async fn anotar_un_lector_con_el_pedido_ya_desarmado_lo_aborta_y_no_lo_anota() {
+        let manager = ScreencastManager::default();
+        manager.arm("p".into(), 1);
+        assert!(manager.disarm("p"));
+        let lector = lector_colgado();
+        let tarea = lector.inner().abort_handle();
+
+        let anotado = manager.register_armed("p", 1, "flujo".into(), lector);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(!anotado, "el pedido ya no estaba armado: no debía anotarse");
+        assert!(tarea.is_finished(), "el lector naciente debía abortarse");
+        assert!(
+            manager.abort("flujo").is_none(),
+            "no debía quedar anotado por flujo"
+        );
+        assert!(
+            manager.abort("p").is_none(),
+            "no debía quedar anotado por pedido"
+        );
+    }
+
+    #[tokio::test]
+    async fn mirar_el_pedido_armado_no_lo_consume() {
+        let manager = ScreencastManager::default();
+        manager.arm("pedido-1".into(), 1);
+
+        assert_eq!(manager.peek_armed(1), Some("pedido-1".to_string()));
+        assert_eq!(
+            manager.peek_armed(1),
+            Some("pedido-1".to_string()),
+            "mirar el pedido no debía consumirlo"
+        );
+    }
+
+    #[tokio::test]
+    async fn cortar_por_un_pedido_deja_vivo_el_lector_de_otro_pedido() {
+        let manager = ScreencastManager::default();
+        let (a, b) = (lector_colgado(), lector_colgado());
+        let (tarea_a, tarea_b) = (a.inner().abort_handle(), b.inner().abort_handle());
+        register_reader(&manager, "flujo-a", 1, "pedido-a", a);
+        register_reader(&manager, "flujo-b", 1, "pedido-b", b);
+
+        assert_eq!(manager.abort("pedido-a"), Some("flujo-a".to_string()));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            tarea_a.is_finished(),
+            "el lector del pedido cortado sigue vivo"
+        );
+        assert!(
+            !tarea_b.is_finished(),
+            "el lector del otro pedido no debía tocarse"
+        );
+        assert_eq!(manager.abort("pedido-b"), Some("flujo-b".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reofrecer_el_mismo_flujo_aborta_el_lector_viejo_y_actualiza_el_pedido() {
+        let manager = ScreencastManager::default();
+        let (viejo, nuevo) = (lector_colgado(), lector_colgado());
+        let (tarea_vieja, tarea_nueva) =
+            (viejo.inner().abort_handle(), nuevo.inner().abort_handle());
+        register_reader(&manager, "flujo-x", 1, "pedido-1", viejo);
+        register_reader(&manager, "flujo-x", 1, "pedido-2", nuevo);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(tarea_vieja.is_finished(), "el lector viejo debía abortarse");
+        assert!(
+            !tarea_nueva.is_finished(),
+            "el lector nuevo debía seguir vivo"
+        );
+        assert!(
+            manager.abort("pedido-1").is_none(),
+            "el pedido viejo ya no debía apuntar a ningún lector"
+        );
+        assert_eq!(
+            manager.abort("pedido-2"),
+            Some("flujo-x".to_string()),
+            "el lector debía quedar anotado con el pedido nuevo"
+        );
     }
 
     #[test]
@@ -1733,7 +1916,7 @@ mod tests {
         let screencast = Arc::new(ScreencastManager::default());
         let lector = lector_colgado();
         let tarea_lector = lector.inner().abort_handle();
-        screencast.register("flujo-a".into(), 1, lector);
+        register_reader(&screencast, "flujo-a", 1, "pedido-a", lector);
 
         // Cuerpo de `sync_connect` posterior a `register`: nunca termina solo.
         let cuerpo = {
