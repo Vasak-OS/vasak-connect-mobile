@@ -506,36 +506,35 @@ async fn sync_connect(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Recién con la sesión establecida se avisa «conectado».
-    let _ = app.emit(
-        SYNC_STATUS,
-        SyncStatusPayload {
-            device_id: device_id.clone(),
-            connected: true,
-            kvm_available,
-        },
-    );
     // Id único de esta sesión: marca su emisor y sus lectores de segunda pantalla para
     // que, al cortarse, se limpien SÓLO sus recursos. Antes, caerse cualquier sesión
     // abortaba todos los lectores y borraba el emisor publicado, que podía ser el de
     // otra sesión todavía viva.
+    let session_id = state.next_session.fetch_add(1, Ordering::Relaxed);
+
+    // Se registra el emisor de la sesión para que los comandos de segunda pantalla
+    // (`second_screen_start`/`stop`) puedan inyectarle mensajes salientes sin ser
+    // dueños del socket. El guard garantiza que, al soltarse —corte ordenado, error, o
+    // cancelación/panic de esta future—, se retire el emisor de la tabla, se aborten
+    // los lectores de segunda pantalla de esta sesión y se avise «desconectado». Antes
+    // esa limpieza era una sentencia al final, que no corría si la future se cancelaba
+    // o paniqueaba después de registrar, dejando una entrada stale en `live` (#26).
     //
-    // El id se asigna y el emisor se registra bajo el MISMO candado, para que el orden
-    // de los ids coincida siempre con el orden de registro: así `remove`, que al caer la
-    // actual elige el id mayor como «la más reciente», no puede elegir una sesión que en
-    // realidad registró antes porque dos `sync_connect` concurrentes se cruzaron entre
-    // el `fetch_add` y el `register`. Se recupera un candado envenenado (`into_inner`),
-    // consistente con el camino caliente de `send_input_batch`, para no dejar la sesión
-    // sin registrar por un envenenamiento transitorio.
-    let session_id = {
-        let mut table = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let id = state.next_session.fetch_add(1, Ordering::Relaxed);
-        // Se anota el emisor para que el touchpad y los comandos de segunda pantalla
-        // (`second_screen_start`/`stop`) le inyecten mensajes salientes sin ser dueños
-        // del socket. Se quita al cortarse la sesión (más abajo).
-        table.register(id, out_tx.clone());
-        id
-    };
+    // El aviso «conectado» lo emite ahora el propio `register`, bajo el mismo lock de la
+    // tabla que la inserción (recién con la sesión establecida, tras el handshake). Antes
+    // se emitía acá, antes de registrar y fuera de todo lock: una reconexión del mismo
+    // escritorio podía colar su «conectado» entre el «desconectado» de la sesión saliente
+    // y su baja de la tabla, dejando la interfaz en «desconectado» con una sesión viva
+    // (#28). Serializar los dos avisos bajo el lock de la tabla cierra esa carrera.
+    let _session = SessionGuard::register(
+        state.sessions.clone(),
+        state.screencast.clone(),
+        session_id,
+        device_id.clone(),
+        kvm_available,
+        out_tx.clone(),
+        Some(app.clone()),
+    );
 
     // El sumidero de la segunda pantalla: al llegar un ofrecimiento abre el
     // side-stream contra la misma IP del escritorio y el `payload_port` ofrecido,
@@ -569,43 +568,11 @@ async fn sync_connect(
     )
     .await;
 
-    // La sesión se cayó: se limpian SÓLO los recursos de segunda pantalla de ESTA
-    // sesión —sus lectores abiertos y sus pedidos armados que nunca recibieron
-    // oferta— y se retira su emisor de la tabla. Los de otra sesión viva quedan
-    // intactos. Antes de avisar «desconectado». Se emite «inactivo» por cada uno para
-    // que el webview no se quede con el último cuadro congelado ni esperando para
-    // siempre un arranque que ya no llega.
-    let cleanup = state.screencast.abort_session(session_id);
-    for id in cleanup.streams {
-        emit_state(
-            &app,
-            &id,
-            None,
-            false,
-            Some("la sesión con el escritorio se cortó".to_string()),
-        );
-    }
-    for request_id in cleanup.requests {
-        emit_state(
-            &app,
-            &request_id,
-            Some(&request_id),
-            false,
-            Some("la sesión con el escritorio se cortó".to_string()),
-        );
-    }
-    if let Ok(mut table) = state.sessions.lock() {
-        table.remove(session_id);
-    }
-    let _ = app.emit(
-        SYNC_STATUS,
-        SyncStatusPayload {
-            device_id,
-            connected: false,
-            // Sin sesión no hay KVM: la interfaz esconde el touchpad al desconectar.
-            kvm_available: false,
-        },
-    );
+    // La sesión se cayó (o `run_loop` volvió): `_session` se suelta al salir de alcance
+    // —acá o en una cancelación/panic— y su `Drop` hace toda la limpieza: retira el
+    // emisor de la tabla, aborta SÓLO los recursos de segunda pantalla de ESTA sesión
+    // avisando «inactivo» de cada uno, y emite «desconectado». Los de otra sesión viva
+    // quedan intactos.
     result.map_err(|e| e.to_string())
 }
 
@@ -709,42 +676,67 @@ pub(crate) struct ScreencastStatePayload {
     message: Option<String>,
 }
 
+/// Una sesión de sincronización viva: su emisor saliente y el `device_id` del
+/// escritorio con el que está. El `device_id` se guarda para que la tabla sepa
+/// cuántas sesiones hay de un mismo escritorio: una recarga del webview puede dejar
+/// dos sesiones vivas del mismo `device_id`, y el estado «desconectado» no se debe
+/// avisar hasta que caiga la última (ver [`SessionTable::remove`]).
+struct LiveSession {
+    out: mpsc::Sender<Message>,
+    device_id: String,
+}
+
 /// Las sesiones de sincronización vivas y cuál es la actual, con su emisor saliente.
 /// Los comandos de segunda pantalla toman el emisor de la sesión actual para pedir o
 /// cortar un flujo. Reemplaza al slot único de emisor: al caerse una sesión se
 /// remueve SÓLO la suya, y si era la actual se elige otra viva en vez de dejar el
 /// canal sin destino mientras quede alguna en pie. Se comparte por [`ChannelState`].
+///
+/// Además es **consciente del `device_id`**: lleva cuántas sesiones vivas hay por
+/// escritorio para no avisar «desconectado» mientras quede otra del mismo escritorio
+/// (#28).
 #[derive(Default)]
 pub(crate) struct SessionTable {
-    live: HashMap<SessionId, mpsc::Sender<Message>>,
+    live: HashMap<SessionId, LiveSession>,
     current: Option<SessionId>,
 }
 
 impl SessionTable {
-    /// Anota una sesión viva y la deja como actual: la última en conectar es el
-    /// destino por omisión de la segunda pantalla.
-    fn register(&mut self, id: SessionId, out: mpsc::Sender<Message>) {
-        self.live.insert(id, out);
+    /// Anota una sesión viva —con el escritorio al que pertenece— y la deja como
+    /// actual: la última en conectar es el destino por omisión de la segunda pantalla.
+    fn register(&mut self, id: SessionId, device_id: String, out: mpsc::Sender<Message>) {
+        self.live.insert(id, LiveSession { out, device_id });
         self.current = Some(id);
     }
 
     /// Remueve una sesión que se cayó. Si era la actual, elige la viva más reciente
     /// (el `SessionId` mayor) para no dejar los comandos sin destino mientras quede
-    /// alguna en pie, y de forma determinística: la última en conectar, no una
-    /// cualquiera del orden arbitrario del `HashMap`. «Id mayor = más reciente» vale
-    /// siempre porque el id se asigna y la sesión se registra bajo el mismo candado
-    /// (ver `sync_connect`), así que el orden de los ids coincide con el de registro.
-    fn remove(&mut self, id: SessionId) {
-        self.live.remove(&id);
-        if self.current == Some(id) {
-            self.current = self.live.keys().max().copied();
+    /// alguna en pie, de forma determinística: la última en conectar, no una cualquiera
+    /// del orden arbitrario del `HashMap`. «Id mayor = más reciente» vale porque los ids
+    /// los entrega `next_session` de forma monótona, en el orden en que las sesiones
+    /// arrancan a conectar.
+    ///
+    /// Devuelve `true` cuando con esta baja el conteo de sesiones vivas del mismo
+    /// `device_id` llegó a cero —el escritorio quedó realmente desconectado— y `false`
+    /// si queda otra sesión suya viva (o si la sesión no estaba en la tabla). El guard
+    /// usa ese veredicto para emitir `connected: false` SÓLO cuando el escritorio ya no
+    /// tiene ninguna sesión, y no cuando se cae una de dos del mismo escritorio (#28).
+    fn remove(&mut self, id: SessionId) -> bool {
+        match self.live.remove(&id) {
+            Some(gone) => {
+                if self.current == Some(id) {
+                    self.current = self.live.keys().max().copied();
+                }
+                !self.live.values().any(|s| s.device_id == gone.device_id)
+            }
+            None => false,
         }
     }
 
     /// La sesión actual y un clon de su emisor, si hay alguna viva.
     fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         let id = self.current?;
-        self.live.get(&id).map(|out| (id, out.clone()))
+        self.live.get(&id).map(|s| (id, s.out.clone()))
     }
 
     /// Como `current`, pero saltea un emisor ya cerrado: si la sesión actual sigue con
@@ -765,9 +757,145 @@ impl SessionTable {
         }
         self.live
             .iter()
-            .filter(|(_, out)| !out.is_closed())
+            .filter(|(_, s)| !s.out.is_closed())
             .max_by_key(|(id, _)| **id)
-            .map(|(id, out)| (*id, out.clone()))
+            .map(|(id, s)| (*id, s.out.clone()))
+    }
+}
+
+/// Dueño del ciclo de vida de una sesión de sincronización en la [`SessionTable`].
+/// Registra el emisor de la sesión al construirse y, al soltarse, retira su entrada
+/// de la tabla, aborta sus lectores de segunda pantalla y avisa «desconectado» a la
+/// interfaz —**pase lo que pase** con la future de `sync_connect`: corte ordenado,
+/// error, o cancelación/panic entre `register` y el final—.
+///
+/// Antes esa limpieza era una sentencia al final de `sync_connect`, que no corría si
+/// la future se cancelaba o paniqueaba después de `register`, dejando una entrada
+/// *stale* en `live` (y lectores de segunda pantalla huérfanos). Un `Drop` la vuelve
+/// cancel-safe, y cubre por igual a los tres consumidores de la tabla —touchpad,
+/// segunda pantalla y screencast— que comparten esta misma propiedad del ciclo de
+/// vida. Ancla: #26.
+struct SessionGuard {
+    sessions: Arc<Mutex<SessionTable>>,
+    screencast: Arc<ScreencastManager>,
+    id: SessionId,
+    /// El escritorio de esta sesión. Va en el guard —no sólo en `notify`— para que la
+    /// tabla lo registre y sepa contar sesiones por escritorio incluso en las pruebas,
+    /// que corren con `notify: None`.
+    device_id: String,
+    /// El `AppHandle` con el que avisarle a la interfaz al soltarse (el evento
+    /// [`SYNC_STATUS`] «desconectado» y los de segunda pantalla). `None` en las pruebas,
+    /// que ejercen sólo la limpieza de las estructuras (el núcleo del bug) sin una app.
+    notify: Option<AppHandle>,
+}
+
+impl SessionGuard {
+    /// Anota el emisor de la sesión en la tabla —con su `device_id`— y devuelve el guard
+    /// que la limpiará al salir de alcance. El candado envenenado se saltea igual que en
+    /// el resto del canal: la sesión simplemente no se publica.
+    ///
+    /// Avisa «conectado» a la interfaz **bajo el mismo lock de la tabla** que la
+    /// inserción, para que el estado conectado/desconectado quede serializado con las
+    /// altas y bajas: una reconexión del mismo escritorio no puede intercalar su
+    /// «conectado» con el «desconectado» de la sesión saliente (#28).
+    fn register(
+        sessions: Arc<Mutex<SessionTable>>,
+        screencast: Arc<ScreencastManager>,
+        id: SessionId,
+        device_id: String,
+        kvm_available: bool,
+        out: mpsc::Sender<Message>,
+        notify: Option<AppHandle>,
+    ) -> Self {
+        if let Ok(mut table) = sessions.lock() {
+            table.register(id, device_id.clone(), out);
+            if let Some(app) = &notify {
+                let _ = app.emit(
+                    SYNC_STATUS,
+                    SyncStatusPayload {
+                        device_id: device_id.clone(),
+                        connected: true,
+                        // Si el escritorio anunció la capacidad `Input`, la interfaz
+                        // habilita el touchpad; si no, lo muestra «no disponible».
+                        kvm_available,
+                    },
+                );
+            }
+        }
+        SessionGuard {
+            sessions,
+            screencast,
+            id,
+            device_id,
+            notify,
+        }
+    }
+
+    /// Avisa «desconectado» a la interfaz, si hay con qué. Lo llama el `Drop` cuando la
+    /// baja de esta sesión dejó al escritorio sin ninguna viva.
+    fn emit_disconnected(&self) {
+        if let Some(app) = &self.notify {
+            let _ = app.emit(
+                SYNC_STATUS,
+                SyncStatusPayload {
+                    device_id: self.device_id.clone(),
+                    connected: false,
+                    // Sin sesión no hay KVM: la interfaz esconde el touchpad al desconectar.
+                    kvm_available: false,
+                },
+            );
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // Limpiar SÓLO los recursos de segunda pantalla de ESTA sesión —sus lectores
+        // abiertos y sus pedidos armados que nunca recibieron oferta— y avisar
+        // «inactivo» por cada uno para que el webview no se quede con el último cuadro
+        // congelado ni esperando para siempre un arranque que ya no llega. Los de otra
+        // sesión viva quedan intactos.
+        let cleanup = self.screencast.abort_session(self.id);
+        if let Some(app) = &self.notify {
+            for id in cleanup.streams {
+                emit_state(
+                    app,
+                    &id,
+                    None,
+                    false,
+                    Some("la sesión con el escritorio se cortó".to_string()),
+                );
+            }
+            for request_id in cleanup.requests {
+                emit_state(
+                    app,
+                    &request_id,
+                    Some(&request_id),
+                    false,
+                    Some("la sesión con el escritorio se cortó".to_string()),
+                );
+            }
+        }
+        // Retirar el emisor de la tabla y, si con esta baja el escritorio quedó sin
+        // ninguna sesión viva, avisar «desconectado» **bajo el mismo lock** que la baja.
+        // Serializar el aviso con la mutación de la tabla cierra la carrera con una
+        // reconexión del mismo escritorio: ésta emite «conectado» también bajo el lock, al
+        // registrarse, así que los dos avisos no pueden intercalarse —gane quien gane el
+        // lock, el estado final coincide con las sesiones vivas— (#28). Sólo se avisa
+        // cuando no quedó otra viva del mismo `device_id`: tras una recarga del webview
+        // pueden coexistir dos sesiones de un escritorio, y la caída de una no debe
+        // marcarlo desconectado mientras la otra siga en pie. El lock de la tabla se toma
+        // y se suelta aparte del de screencast (más arriba): no se anidan.
+        match self.sessions.lock() {
+            Ok(mut table) => {
+                if table.remove(self.id) {
+                    self.emit_disconnected();
+                }
+            }
+            // Candado envenenado: no se pudo consultar la tabla. Se avisa igual
+            // «desconectado» para no dejar la interfaz pegada en «conectado».
+            Err(_) => self.emit_disconnected(),
+        }
     }
 }
 
@@ -1288,7 +1416,11 @@ mod pointer_tests {
     fn con_la_cola_llena_el_envio_falla_con_el_codigo_dropped() {
         let state = ChannelState::default();
         let (tx, mut rx) = mpsc::channel(1);
-        state.sessions.lock().unwrap().register(1, tx);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .register(1, "esc-a".into(), tx);
         assert_eq!(
             send_input_batch(&state, vec![mov(1), mov(2)]),
             Err("dropped".to_string())
@@ -1300,7 +1432,11 @@ mod pointer_tests {
     fn con_sesion_el_lote_llega_convertido_y_en_orden() {
         let state = ChannelState::default();
         let (tx, mut rx) = mpsc::channel(4);
-        state.sessions.lock().unwrap().register(1, tx);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .register(1, "esc-a".into(), tx);
         send_input_batch(&state, vec![mov(1), mov(2)]).unwrap();
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -1319,8 +1455,8 @@ mod pointer_tests {
         let (tx_b, mut rx_b) = mpsc::channel(4);
         {
             let mut tabla = state.sessions.lock().unwrap();
-            tabla.register(1, tx_a);
-            tabla.register(2, tx_b); // B, la más reciente, es la actual.
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b); // B, la más reciente, es la actual.
             tabla.remove(2); // Se cae la actual.
         }
         send_input_batch(&state, vec![mov(9)]).unwrap();
@@ -1338,8 +1474,8 @@ mod pointer_tests {
         let (tx_b, rx_b) = mpsc::channel(4);
         {
             let mut tabla = state.sessions.lock().unwrap();
-            tabla.register(1, tx_a);
-            tabla.register(2, tx_b); // B, la más reciente, es la actual.
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b); // B, la más reciente, es la actual.
         }
         // El writer de B salió pero su `remove` todavía no corrió: la tabla la sigue
         // teniendo como actual con el emisor ya cerrado.
@@ -1358,8 +1494,8 @@ mod pointer_tests {
         let (tx_b, rx_b) = mpsc::channel(4);
         {
             let mut tabla = state.sessions.lock().unwrap();
-            tabla.register(1, tx_a);
-            tabla.register(2, tx_b);
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b);
         }
         drop(rx_a);
         drop(rx_b);
@@ -1376,8 +1512,8 @@ mod pointer_tests {
         let (tx_b, mut rx_b) = mpsc::channel(4);
         {
             let mut tabla = state.sessions.lock().unwrap();
-            tabla.register(1, tx_a);
-            tabla.register(2, tx_b);
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b);
         }
         send_input_batch(&state, vec![mov(1)]).unwrap();
         assert!(rx_b.try_recv().is_ok());
@@ -1390,7 +1526,7 @@ mod pointer_tests {
         let (tx, _rx) = mpsc::channel(4);
         {
             let mut tabla = state.sessions.lock().unwrap();
-            tabla.register(1, tx);
+            tabla.register(1, "esc-a".into(), tx);
             tabla.remove(1);
         }
         assert_eq!(
@@ -1406,7 +1542,7 @@ mod pointer_tests {
         for _ in 0..64 {
             let mut tabla = SessionTable::default();
             for id in 1..=3 {
-                tabla.register(id, mpsc::channel(1).0);
+                tabla.register(id, format!("esc-{id}"), mpsc::channel(1).0);
             }
             assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
             tabla.remove(3);
@@ -1420,10 +1556,49 @@ mod pointer_tests {
     fn quitar_una_sesion_que_no_es_la_actual_no_cambia_la_actual() {
         let mut tabla = SessionTable::default();
         for id in 1..=3 {
-            tabla.register(id, mpsc::channel(1).0);
+            tabla.register(id, format!("esc-{id}"), mpsc::channel(1).0);
         }
         tabla.remove(1);
         assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
+    }
+
+    #[test]
+    fn el_touchpad_elige_la_viva_de_mayor_id_salteando_las_cerradas() {
+        // Con ids 1..=4 y la 4 (la actual) y la 3 cerradas, el destino es la 2, la
+        // mayor entre las vivas. Se repite con tablas nuevas: un `keys().next()` en
+        // la selección, con la semilla aleatoria del `HashMap`, elegiría a veces la 1.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            let mut receptores = Vec::new();
+            for id in 1..=4u64 {
+                let (tx, rx) = mpsc::channel(1);
+                tabla.register(id, format!("esc-{id}"), tx);
+                receptores.push(rx);
+            }
+            receptores.truncate(2); // Se cierran los canales de las sesiones 3 y 4.
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(2));
+        }
+    }
+
+    #[test]
+    fn tras_el_reload_del_webview_el_touchpad_sigue_y_solo_la_ultima_baja_avisa_desconectado() {
+        // Dos sesiones del MISMO escritorio (reload): el touchpad rutea a la más
+        // reciente; al caerse ésta sigue por la sobreviviente sin avisar desconectado,
+        // y recién la baja de la última sí lo avisa.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            let (tx_a, _rx_a) = mpsc::channel(1);
+            let (tx_b, _rx_b) = mpsc::channel(1);
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-a".into(), tx_b);
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(2));
+
+            assert!(!tabla.remove(2), "queda la sesión 1 del mismo escritorio");
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(1));
+
+            assert!(tabla.remove(1), "cayó la última: se avisa desconectado");
+            assert!(tabla.current_live().is_none());
+        }
     }
 }
 
@@ -1494,8 +1669,8 @@ mod tests {
     #[test]
     fn al_caerse_la_sesion_actual_se_elige_otra_viva_como_actual() {
         let mut tabla = SessionTable::default();
-        tabla.register(1, emisor());
-        tabla.register(2, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
         assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
 
         tabla.remove(2);
@@ -1506,8 +1681,8 @@ mod tests {
     #[test]
     fn caerse_una_sesion_que_no_es_la_actual_no_mueve_la_actual() {
         let mut tabla = SessionTable::default();
-        tabla.register(1, emisor());
-        tabla.register(2, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
 
         tabla.remove(1);
 
@@ -1518,8 +1693,85 @@ mod tests {
     fn sin_sesiones_vivas_no_hay_sesion_actual() {
         let mut tabla = SessionTable::default();
         assert!(tabla.current().is_none());
-        tabla.register(1, emisor());
+        tabla.register(1, "esc-a".into(), emisor());
         tabla.remove(1);
         assert!(tabla.current().is_none());
+    }
+
+    #[test]
+    fn caerse_una_de_dos_sesiones_del_mismo_escritorio_no_lo_marca_desconectado() {
+        // Tras recargar el webview coexisten dos sesiones del mismo escritorio.
+        let mut tabla = SessionTable::default();
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-a".into(), emisor());
+
+        assert!(
+            !tabla.remove(1),
+            "queda otra sesión viva del mismo escritorio: no se debe avisar desconectado"
+        );
+        assert!(
+            tabla.remove(2),
+            "cayó la última sesión del escritorio: se debe avisar desconectado"
+        );
+    }
+
+    #[test]
+    fn el_conteo_de_sesiones_es_por_escritorio_y_no_global() {
+        let mut tabla = SessionTable::default();
+        tabla.register(1, "esc-a".into(), emisor());
+        tabla.register(2, "esc-b".into(), emisor());
+
+        assert!(
+            tabla.remove(1),
+            "esc-a quedó sin sesiones aunque esc-b siga viva"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelar_la_future_de_la_sesion_limpia_la_tabla_y_aborta_los_lectores() {
+        let sessions = Arc::new(Mutex::new(SessionTable::default()));
+        let screencast = Arc::new(ScreencastManager::default());
+        let lector = lector_colgado();
+        let tarea_lector = lector.inner().abort_handle();
+        screencast.register("flujo-a".into(), 1, lector);
+
+        // Cuerpo de `sync_connect` posterior a `register`: nunca termina solo.
+        let cuerpo = {
+            let guard = SessionGuard::register(
+                sessions.clone(),
+                screencast.clone(),
+                1,
+                "esc-a".into(),
+                false,
+                emisor(),
+                None,
+            );
+            async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }
+        };
+        assert!(
+            sessions.lock().unwrap().current().is_some(),
+            "la sesión debía quedar registrada"
+        );
+
+        // Se cancela la future (se la dropea) sin que llegue al final.
+        let resultado = tokio::time::timeout(Duration::from_millis(10), cuerpo).await;
+        assert!(resultado.is_err(), "la future debía cancelarse por timeout");
+
+        assert!(
+            sessions.lock().unwrap().current().is_none(),
+            "quedó una entrada stale en la tabla de sesiones"
+        );
+        // El Drop no sólo saca al lector del registro: lo aborta. Se espera a que el
+        // runtime procese la cancelación y se afirma sobre el handle guardado, para
+        // que un retiro-sin-aborto no pase la prueba en silencio.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            tarea_lector.is_finished(),
+            "el lector de segunda pantalla quedó huérfano"
+        );
     }
 }
