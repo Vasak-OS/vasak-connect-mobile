@@ -351,6 +351,48 @@ describe('touchpad: cancelar y casos límite', () => {
 		expect(t.eventos).toEqual([]);
 	});
 
+	test('cancelar un dedo con otro apoyado no corta el movimiento del que queda', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.down(2, 50, 0);
+		t.gestos.cancelPointer(1);
+		t.gestos.move(2, 60, 50);
+		t.gestos.flush();
+		expect(t.eventos).toEqual([
+			{
+				event: 'pointer_motion',
+				dx: Math.trunc(10 * POINTER_GAIN),
+				dy: Math.trunc(50 * POINTER_GAIN),
+			},
+		]);
+	});
+
+	test('cancelar un dedo envenena el tap: levantar después el que queda no hace clic', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.down(2, 50, 0);
+		t.avanzar(50);
+		t.gestos.cancelPointer(1);
+		t.gestos.up(2);
+		expect(t.eventos.filter((e) => e.event === 'pointer_button')).toEqual([]);
+	});
+
+	test('cancelar el último contacto descarta lo pendiente y no hace clic', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.move(1, 30, 0);
+		t.gestos.cancelPointer(1);
+		expect(t.hayPendiente()).toBe(false);
+		t.gestos.up(1);
+		t.gestos.flush();
+		expect(t.eventos).toEqual([]);
+	});
+
+	test('cancelar un puntero desconocido no hace nada', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.cancelPointer(9);
+		t.gestos.move(1, 30, 0);
+		t.gestos.flush();
+		expect(t.eventos).toEqual([{ event: 'pointer_motion', dx: Math.trunc(30 * POINTER_GAIN), dy: 0 }]);
+	});
+
 	test('mover o soltar un puntero desconocido no hace nada', () => {
 		t.gestos.move(9, 10, 10);
 		t.gestos.up(9);
