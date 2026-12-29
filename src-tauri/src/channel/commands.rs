@@ -1776,6 +1776,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn un_stop_del_escritorio_de_otra_sesion_no_aborta_el_lector_con_el_mismo_id_de_flujo() {
+        let manager = ScreencastManager::default();
+        let (a, b) = (lector_colgado(), lector_colgado());
+        let (tarea_a, tarea_b) = (a.inner().abort_handle(), b.inner().abort_handle());
+        register_reader(&manager, "flujo-x", 1, "pedido-a", a);
+        register_reader(&manager, "flujo-x", 2, "pedido-b", b);
+
+        assert_eq!(
+            manager.abort_owned(2, "flujo-x"),
+            Some("flujo-x".to_string())
+        );
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(tarea_b.is_finished(), "el lector de B debía cortarse");
+        assert!(
+            !tarea_a.is_finished(),
+            "el Stop de B no debía abortar el lector de A"
+        );
+        // El de A sigue anotado y sólo su sesión lo corta.
+        assert_eq!(
+            manager.abort_owned(1, "flujo-x"),
+            Some("flujo-x".to_string())
+        );
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tarea_a.is_finished());
+    }
+
+    #[tokio::test]
+    async fn un_stop_de_una_sesion_sin_lector_con_ese_id_no_corta_nada_ajeno() {
+        let manager = ScreencastManager::default();
+        let a = lector_colgado();
+        let tarea_a = a.inner().abort_handle();
+        register_reader(&manager, "flujo-x", 1, "pedido-a", a);
+
+        assert_eq!(manager.abort_owned(2, "flujo-x"), None);
+        // Tampoco por el request_id de otra sesión.
+        assert_eq!(manager.abort_owned(2, "pedido-a"), None);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(!tarea_a.is_finished(), "el lector de A no debía tocarse");
+        manager.abort_owned(1, "flujo-x");
+    }
+
+    #[tokio::test]
+    async fn el_stop_dirigido_tambien_resuelve_el_request_id_pero_dentro_de_la_sesion() {
+        let manager = ScreencastManager::default();
+        register_reader(&manager, "flujo-x", 1, "pedido-a", lector_colgado());
+
+        assert_eq!(
+            manager.abort_owned(1, "pedido-a"),
+            Some("flujo-x".to_string())
+        );
+        assert_eq!(manager.abort_owned(1, "flujo-x"), None);
+    }
+
+    #[tokio::test]
+    async fn registrar_un_flujo_de_otra_sesion_con_un_id_ya_en_uso_no_reemplaza_ni_aborta_el_lector(
+    ) {
+        let manager = ScreencastManager::default();
+        let (a, b) = (lector_colgado(), lector_colgado());
+        let (tarea_a, tarea_b) = (a.inner().abort_handle(), b.inner().abort_handle());
+        register_reader(&manager, "flujo-x", 1, "pedido-a", a);
+        register_reader(&manager, "flujo-x", 2, "pedido-b", b);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            !tarea_a.is_finished(),
+            "la oferta de B no debía abortar el lector de A"
+        );
+        assert!(!tarea_b.is_finished(), "el lector de B debía quedar vivo");
+        // Conviven: cada uno se corta por su sesión.
+        assert!(manager.abort_owned(1, "flujo-x").is_some());
+        assert!(manager.abort_owned(2, "flujo-x").is_some());
+    }
+
+    #[tokio::test]
+    async fn reofrecer_el_mismo_flujo_en_la_misma_sesion_aborta_el_lector_viejo() {
+        let manager = ScreencastManager::default();
+        let (viejo, nuevo) = (lector_colgado(), lector_colgado());
+        let (tarea_viejo, tarea_nuevo) =
+            (viejo.inner().abort_handle(), nuevo.inner().abort_handle());
+        register_reader(&manager, "flujo-x", 1, "pedido-1", viejo);
+        register_reader(&manager, "flujo-x", 1, "pedido-2", nuevo);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(tarea_viejo.is_finished(), "el lector viejo debía abortarse");
+        assert!(!tarea_nuevo.is_finished(), "el nuevo debía quedar vivo");
+        manager.abort_owned(1, "flujo-x");
+    }
+
+    #[tokio::test]
+    async fn cortar_desde_el_front_devuelve_la_sesion_duena_del_flujo() {
+        let manager = ScreencastManager::default();
+        register_reader(&manager, "flujo-a", 1, "pedido-a", lector_colgado());
+        register_reader(&manager, "flujo-b", 2, "pedido-b", lector_colgado());
+
+        assert_eq!(manager.abort("flujo-b"), Some((2, "flujo-b".to_string())));
+        assert_eq!(manager.abort("pedido-a"), Some((1, "flujo-a".to_string())));
+        assert_eq!(manager.abort("flujo-a"), None);
+    }
+
+    #[tokio::test]
+    async fn desarmar_un_pedido_devuelve_la_sesion_a_la_que_estaba_armado() {
+        let manager = ScreencastManager::default();
+        manager.arm("pedido-a".into(), 1);
+        manager.arm("pedido-b".into(), 2);
+
+        assert_eq!(manager.disarm("pedido-b"), Some(2));
+        assert_eq!(manager.disarm("pedido-b"), None);
+        assert_eq!(manager.disarm("pedido-a"), Some(1));
+    }
+
+    #[tokio::test]
     async fn caerse_una_sesion_no_aborta_el_lector_de_otra_sesion_viva() {
         let manager = ScreencastManager::default();
         register_reader(&manager, "flujo-a", 1, "pedido-a", lector_colgado());
