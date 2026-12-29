@@ -18,7 +18,7 @@ use mdns_sd::ServiceDaemon;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
 use vasak_connect_protocol::wire::{
     Capability, DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec,
@@ -929,31 +929,23 @@ struct StreamReader {
     request_id: String,
 }
 
-/// Cuántas tareas de rechazo de ofertas no solicitadas pueden estar en vuelo a la
-/// vez. Cada oferta que no vamos a leer (tardía, códec no soportado, o el pedido se
-/// desarmó mientras el lector arrancaba) dispara un `ScreencastStop` de cortesía al
-/// escritorio; sin cota, una ráfaga de ofertas espurias de un par pareado generaría
-/// tareas sin límite. Pasado el cupo se descarta el aviso: la oferta era espuria
-/// igual y el escritorio corta solo por su propio tope entre marcos (#18).
-const MAX_PENDING_REJECTS: usize = 32;
+/// Le pide al escritorio que corte un flujo que no vamos a leer (oferta tardía,
+/// códec no soportado, o el pedido se desarmó mientras el lector arrancaba). Es NO
+/// BLOQUEANTE y mejor esfuerzo: un `try_send` que no arma una tarea ni espera lugar
+/// en el canal, así una ráfaga de ofertas espurias de un par pareado no genera tareas
+/// sin límite ni puede fijar recursos compartidos esperando un canal con
+/// backpressure. Si el canal está lleno se descarta el aviso —la oferta era espuria
+/// igual, y el escritorio corta solo por su propio tope entre marcos— (#18).
+fn reject_unwanted_offer(out: &mpsc::Sender<Message>, id: String) {
+    let _ = out.try_send(Message::ScreencastStop { id });
+}
 
 /// El registro de la segunda pantalla: los flujos abiertos y los pedidos de arranque
 /// armados que todavía no recibieron su oferta. Lo comparten (vía `Arc` en
 /// [`ChannelState`]) el sumidero que corre en el bucle y los comandos.
+#[derive(Default)]
 pub(crate) struct ScreencastManager {
     inner: Mutex<ScreencastState>,
-    /// Cupos para las tareas de rechazo de ofertas no solicitadas (ver
-    /// [`MAX_PENDING_REJECTS`]). Acota el fan-out de `ScreencastStop` de cortesía.
-    reject_slots: Arc<Semaphore>,
-}
-
-impl Default for ScreencastManager {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::default(),
-            reject_slots: Arc::new(Semaphore::new(MAX_PENDING_REJECTS)),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1073,21 +1065,6 @@ impl ScreencastManager {
         Some(found.1)
     }
 
-    /// Le pide al escritorio que corte un flujo que no vamos a leer (oferta tardía,
-    /// códec no soportado, o el pedido se desarmó mientras el lector arrancaba), con
-    /// una cota de tareas en vuelo: una ráfaga de ofertas espurias no genera tareas sin
-    /// límite (ver [`MAX_PENDING_REJECTS`]). Si no hay cupo se descarta el aviso —la
-    /// oferta era espuria igual, y el escritorio corta solo por su tope entre marcos—.
-    fn reject_offer(&self, out: mpsc::Sender<Message>, id: String) {
-        let Ok(permit) = self.reject_slots.clone().try_acquire_owned() else {
-            return;
-        };
-        tauri::async_runtime::spawn(async move {
-            let _permit = permit;
-            let _ = out.send(Message::ScreencastStop { id }).await;
-        });
-    }
-
     /// Arma un pedido de arranque para una sesión: lo registra para reconocer la
     /// oferta que llegue después. Lo llama `second_screen_start` antes de mandar el
     /// `ScreencastRequest`.
@@ -1185,7 +1162,7 @@ impl ScreencastSink for SessionScreencast {
         let request_id = match self.manager.peek_armed(self.session) {
             Some(request_id) => request_id,
             None => {
-                self.manager.reject_offer(self.out.clone(), stream.id);
+                reject_unwanted_offer(&self.out, stream.id);
                 return;
             }
         };
@@ -1234,7 +1211,7 @@ impl ScreencastSink for SessionScreencast {
             .manager
             .register_armed(&request_id, self.session, stream.id.clone(), handle)
         {
-            self.manager.reject_offer(self.out.clone(), stream.id);
+            reject_unwanted_offer(&self.out, stream.id);
         }
     }
 
