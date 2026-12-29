@@ -71,6 +71,12 @@ export class TouchpadGestures {
 	private pendingY = 0;
 	private mode: 'motion' | 'scroll' = 'motion';
 	private cancelFlush: (() => void) | null = null;
+	/**
+	 * El gesto actual tuvo un contacto cancelado por el sistema: no puede terminar
+	 * en clic, ni siquiera si después aterrizan más dedos (`down` vuelve a subir
+	 * `maxContacts`). Se limpia recién cuando `down` arranca un gesto sin contactos.
+	 */
+	private tapCancelled = false;
 
 	constructor(options: TouchpadOptions) {
 		this.emit = options.emit;
@@ -86,6 +92,7 @@ export class TouchpadGestures {
 			this.travel = 0;
 			this.pendingX = 0;
 			this.pendingY = 0;
+			this.tapCancelled = false;
 		} else {
 			// Cambia la cantidad de dedos: lo pendiente era de otro gesto.
 			this.flush();
@@ -135,7 +142,7 @@ export class TouchpadGestures {
 			return;
 		}
 		this.flush();
-		const isTap = !this.moved && this.now() - this.startedAt <= TAP_MAX_MS;
+		const isTap = !this.moved && !this.tapCancelled && this.now() - this.startedAt <= TAP_MAX_MS;
 		if (isTap && this.maxContacts === 1) this.click('left');
 		else if (isTap && this.maxContacts === 2) this.click('right');
 		this.maxContacts = 0;
@@ -155,22 +162,22 @@ export class TouchpadGestures {
 	 * El sistema canceló **un** contacto: `pointercancel` llega por dedo, así que se
 	 * descarta sólo ese sin emitir clic y los demás siguen intactos. Con dedos
 	 * restantes se corta lo pendiente y se recalcula el modo, igual que al levantar
-	 * un dedo (`up`) pero sin el tap; si era el último contacto se descarta el gesto
-	 * como en `cancel`. No se llama `up(id)` para el dedo cancelado: podría emitir un
-	 * tap que el sistema ya invalidó.
+	 * un dedo (`up`); si era el último contacto se descarta el gesto como en `cancel`.
+	 * No se llama `up(id)` para el dedo cancelado: podría emitir un tap que el sistema
+	 * ya invalidó. El gesto queda marcado (`tapCancelled`) para que tampoco termine en
+	 * clic al levantar los dedos que queden, hasta que `down` arranque uno nuevo.
 	 */
 	cancelPointer(id: number): void {
 		if (!this.contacts.delete(id)) return;
+		// Envenena el tap del gesto entero: a diferencia de `up` (el usuario levantó el
+		// dedo a propósito y el tap de dos dedos puede completarse), un contacto que el
+		// sistema canceló no debe terminar en clic, aunque después aterricen más dedos.
+		this.tapCancelled = true;
 		if (this.contacts.size > 0) {
 			this.flush();
 			this.pendingX = 0;
 			this.pendingY = 0;
 			this.mode = this.contacts.size >= 2 ? 'scroll' : 'motion';
-			// Un contacto cancelado por el sistema envenena el tap del gesto entero: al
-			// levantar después el dedo que queda no debe salir un clic (a diferencia de
-			// `up`, donde el usuario sí levantó el dedo a propósito y el tap de dos
-			// dedos puede completarse).
-			this.maxContacts = 0;
 			return;
 		}
 		this.cancelFlush?.();

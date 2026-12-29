@@ -375,6 +375,29 @@ describe('touchpad: cancelar y casos límite', () => {
 		expect(t.eventos.filter((e) => e.event === 'pointer_button')).toEqual([]);
 	});
 
+	test('un dedo nuevo después de cancelar otro no revive el tap de dos dedos', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.down(2, 50, 0);
+		t.avanzar(50);
+		t.gestos.cancelPointer(1);
+		t.gestos.down(3, 100, 0);
+		t.gestos.up(2);
+		t.gestos.up(3);
+		expect(t.eventos.filter((e) => e.event === 'pointer_button')).toEqual([]);
+	});
+
+	test('sin cancelar, dos dedos quietos levantados en secuencia siguen dando clic derecho', () => {
+		t.gestos.down(1, 0, 0);
+		t.gestos.down(2, 50, 0);
+		t.avanzar(50);
+		t.gestos.up(1);
+		t.gestos.up(2);
+		expect(t.eventos).toEqual([
+			{ event: 'pointer_button', button: 'right', pressed: true },
+			{ event: 'pointer_button', button: 'right', pressed: false },
+		]);
+	});
+
 	test('cancelar el último contacto descarta lo pendiente y no hace clic', () => {
 		t.gestos.down(1, 0, 0);
 		t.gestos.move(1, 30, 0);
