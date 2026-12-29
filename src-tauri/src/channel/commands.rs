@@ -21,8 +21,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::{mpsc, oneshot};
 use vasak_connect_protocol::pure::{evaluate_peer_cert, TrustDecision};
 use vasak_connect_protocol::wire::{
-    DeviceKind, Message, PeerInfo, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
-    SERVICE_TYPE,
+    DeviceKind, InputEvent, Message, PeerInfo, PointerButton, ScreencastCodec, ScreencastRequest,
+    PROTOCOL_VERSION, SERVICE_TYPE,
 };
 
 use super::identity::{self, Identity};
@@ -31,8 +31,9 @@ use super::screencast::{self, ScreencastSink, ScreencastStream};
 use super::store::{self, PairedPeer};
 use super::transport::{self, Session, SessionError};
 use super::{
-    apply_event, pairing, snapshot, sync, ChannelState, SessionId, PAIRING_RESULT, PAIRING_SAS,
-    PEERS_CHANGED, SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE, SELF_NAME, SYNC_STATUS,
+    apply_event, pairing, snapshot, sync, try_send_inputs, ChannelState, InputError, SessionId,
+    PAIRING_RESULT, PAIRING_SAS, PEERS_CHANGED, SECOND_SCREEN_FRAME, SECOND_SCREEN_STATE,
+    SELF_NAME, SYNC_STATUS,
 };
 
 /// Cuánto se le da a un pareo antes de cortarlo. Un escritorio que acepta el TCP
@@ -198,6 +199,7 @@ async fn pair_request(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
+        capabilities: Default::default(),
     };
 
     let (confirm_tx, confirm_rx) = oneshot::channel::<bool>();
@@ -461,6 +463,7 @@ async fn sync_connect(
         kind: DeviceKind::Phone,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
+        capabilities: Default::default(),
     };
 
     // Con tope de tiempo: un escritorio que acepta el TCP pero no completa el TLS no
@@ -556,6 +559,76 @@ async fn sync_connect(
     result.map_err(|e| e.to_string())
 }
 
+// ── Control del puntero (touchpad) ───────────────────────────────────────────
+
+/// Un evento de puntero del touchpad, tal como lo manda la interfaz. Es un subconjunto
+/// del contrato `InputEvent`: el teclado queda para un segundo corte, así que no se
+/// puede mandar por acá.
+// Los nombres de variante comparten el prefijo `Pointer` a propósito: espejan los tags
+// serde `pointer_*` del contrato con la interfaz. Sacarles el prefijo rompería ese
+// contrato, así que se silencia el lint que lo propondría.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum PointerInput {
+    PointerMotion {
+        dx: i32,
+        dy: i32,
+    },
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    PointerScroll {
+        dx: i32,
+        dy: i32,
+    },
+}
+
+impl From<PointerInput> for InputEvent {
+    fn from(p: PointerInput) -> Self {
+        match p {
+            PointerInput::PointerMotion { dx, dy } => InputEvent::PointerMotion { dx, dy },
+            PointerInput::PointerButton { button, pressed } => {
+                InputEvent::PointerButton { button, pressed }
+            }
+            PointerInput::PointerScroll { dx, dy } => InputEvent::PointerScroll { dx, dy },
+        }
+    }
+}
+
+/// Manda un lote de eventos de puntero al escritorio por la sesión pareada viva. El
+/// lote entra entero o no entra (un clic no se parte). Falla con un código estable:
+/// `no_session` si no hay sesión (la interfaz avisa «sin conexión») o `dropped` si
+/// la cola está llena (se descarta sin esperar y la interfaz lo ignora).
+#[tauri::command]
+fn send_input(state: State<'_, ChannelState>, events: Vec<PointerInput>) -> Result<(), String> {
+    send_input_batch(&state, events)
+}
+
+/// El cuerpo de `send_input`, sin el envoltorio de Tauri para poder probarlo.
+fn send_input_batch(state: &ChannelState, events: Vec<PointerInput>) -> Result<(), String> {
+    // El destino es la sesión viva de la tabla —la actual si su canal sigue abierto, si
+    // no la de mayor id que lo tenga—, así el touchpad sigue andando mientras quede
+    // alguna sesión viva y una que se cae no se lleva el destino de otra. Se usa
+    // `current_live` (no `current`) para saltear un emisor ya cerrado cuyo `remove`
+    // todavía no corrió: si no, el touchpad tiraría a un canal muerto y daría `Dropped`
+    // habiendo otra sesión en pie. Se recupera un candado envenenado (`into_inner`)
+    // porque es un camino caliente: un envenenamiento transitorio no debe dejar el
+    // touchpad muerto. Se clona el emisor y se suelta el candado antes de encolar (sin
+    // `.await` con el candado tomado).
+    let current = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_live();
+    match current {
+        Some((_, tx)) => try_send_inputs(&tx, events.into_iter().map(InputEvent::from).collect())
+            .map_err(|e| e.code().to_string()),
+        None => Err(InputError::NoSession.code().to_string()),
+    }
+}
+
 // ── Segunda pantalla ───────────────────────────────────────────────────────────
 
 /// Lo que viaja en el evento [`SECOND_SCREEN_FRAME`]: un marco listo para pintar.
@@ -619,8 +692,12 @@ impl SessionTable {
         self.current = Some(id);
     }
 
-    /// Remueve una sesión que se cayó. Si era la actual, elige otra viva (cualquiera)
-    /// para no dejar los comandos sin destino mientras quede alguna en pie.
+    /// Remueve una sesión que se cayó. Si era la actual, elige la viva más reciente
+    /// (el `SessionId` mayor) para no dejar los comandos sin destino mientras quede
+    /// alguna en pie, de forma determinística: la última en conectar, no una cualquiera
+    /// del orden arbitrario del `HashMap`. «Id mayor = más reciente» vale porque los ids
+    /// los entrega `next_session` de forma monótona, en el orden en que las sesiones
+    /// arrancan a conectar.
     ///
     /// Devuelve `true` cuando con esta baja el conteo de sesiones vivas del mismo
     /// `device_id` llegó a cero —el escritorio quedó realmente desconectado— y `false`
@@ -631,7 +708,7 @@ impl SessionTable {
         match self.live.remove(&id) {
             Some(gone) => {
                 if self.current == Some(id) {
-                    self.current = self.live.keys().next().copied();
+                    self.current = self.live.keys().max().copied();
                 }
                 !self.live.values().any(|s| s.device_id == gone.device_id)
             }
@@ -643,6 +720,25 @@ impl SessionTable {
     fn current(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
         let id = self.current?;
         self.live.get(&id).map(|s| (id, s.out.clone()))
+    }
+
+    /// Como `current`, pero saltea un emisor ya cerrado: si la sesión actual sigue con
+    /// su canal abierto la devuelve; si no, elige la viva de mayor id cuyo emisor siga
+    /// abierto. Es para el camino de envío del touchpad: el writer de la sesión actual
+    /// puede salir y dejar su canal cerrado antes de que `remove` corra (hasta el
+    /// próximo keepalive de `run_loop`), y encolar ahí daría `Dropped` habiendo otra
+    /// sesión viva. No muta `current` (eso es tarea de `remove`): sólo elige destino.
+    fn current_live(&self) -> Option<(SessionId, mpsc::Sender<Message>)> {
+        if let Some((id, out)) = self.current() {
+            if !out.is_closed() {
+                return Some((id, out));
+            }
+        }
+        self.live
+            .iter()
+            .filter(|(_, s)| !s.out.is_closed())
+            .max_by_key(|(id, _)| **id)
+            .map(|(id, s)| (*id, s.out.clone()))
     }
 }
 
@@ -1222,9 +1318,261 @@ pub fn init(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             sync_connect,
             clipboard_sync_enabled,
             set_clipboard_sync_enabled,
+            send_input,
             second_screen_start,
             second_screen_stop
         ])
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    fn parse(json: &str) -> PointerInput {
+        serde_json::from_str(json).expect("el JSON de la interfaz debería parsear")
+    }
+
+    #[test]
+    fn el_movimiento_de_la_interfaz_se_convierte_en_pointer_motion() {
+        let e: InputEvent = parse(r#"{"event":"pointer_motion","dx":3,"dy":-4}"#).into();
+        assert_eq!(e, InputEvent::PointerMotion { dx: 3, dy: -4 });
+    }
+
+    #[test]
+    fn el_boton_de_la_interfaz_se_convierte_en_pointer_button() {
+        let e: InputEvent =
+            parse(r#"{"event":"pointer_button","button":"right","pressed":true}"#).into();
+        assert_eq!(
+            e,
+            InputEvent::PointerButton {
+                button: PointerButton::Right,
+                pressed: true
+            }
+        );
+    }
+
+    #[test]
+    fn el_scroll_de_la_interfaz_se_convierte_en_pointer_scroll() {
+        let e: InputEvent = parse(r#"{"event":"pointer_scroll","dx":0,"dy":-2}"#).into();
+        assert_eq!(e, InputEvent::PointerScroll { dx: 0, dy: -2 });
+    }
+
+    #[test]
+    fn la_interfaz_no_puede_mandar_teclado_por_el_touchpad() {
+        let r = serde_json::from_str::<PointerInput>(r#"{"event":"key","code":30,"pressed":true}"#);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn un_evento_sin_etiqueta_o_con_boton_desconocido_se_rechaza() {
+        assert!(serde_json::from_str::<PointerInput>(r#"{"dx":1,"dy":1}"#).is_err());
+        assert!(serde_json::from_str::<PointerInput>(
+            r#"{"event":"pointer_button","button":"laser","pressed":true}"#
+        )
+        .is_err());
+    }
+
+    fn mov(dx: i32) -> PointerInput {
+        PointerInput::PointerMotion { dx, dy: 0 }
+    }
+
+    #[test]
+    fn sin_sesion_el_envio_falla_con_el_codigo_no_session() {
+        let state = ChannelState::default();
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
+    fn con_la_cola_llena_el_envio_falla_con_el_codigo_dropped() {
+        let state = ChannelState::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .register(1, "esc-a".into(), tx);
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1), mov(2)]),
+            Err("dropped".to_string())
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn con_sesion_el_lote_llega_convertido_y_en_orden() {
+        let state = ChannelState::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .register(1, "esc-a".into(), tx);
+        send_input_batch(&state, vec![mov(1), mov(2)]).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 1, dy: 0 })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 2, dy: 0 })
+        );
+    }
+
+    #[test]
+    fn al_caerse_la_sesion_actual_el_touchpad_sigue_por_la_sobreviviente() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b); // B, la más reciente, es la actual.
+            tabla.remove(2); // Se cae la actual.
+        }
+        send_input_batch(&state, vec![mov(9)]).unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 9, dy: 0 })
+        );
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn si_el_canal_de_la_actual_se_cerro_el_touchpad_va_por_la_viva() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b); // B, la más reciente, es la actual.
+        }
+        // El writer de B salió pero su `remove` todavía no corrió: la tabla la sigue
+        // teniendo como actual con el emisor ya cerrado.
+        drop(rx_b);
+        send_input_batch(&state, vec![mov(7)]).unwrap();
+        assert_eq!(
+            rx_a.try_recv().unwrap(),
+            Message::Input(InputEvent::PointerMotion { dx: 7, dy: 0 })
+        );
+    }
+
+    #[test]
+    fn si_todos_los_canales_se_cerraron_el_touchpad_da_no_session() {
+        let state = ChannelState::default();
+        let (tx_a, rx_a) = mpsc::channel(4);
+        let (tx_b, rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b);
+        }
+        drop(rx_a);
+        drop(rx_b);
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
+    fn el_touchpad_manda_a_la_sesion_mas_reciente() {
+        let state = ChannelState::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-b".into(), tx_b);
+        }
+        send_input_batch(&state, vec![mov(1)]).unwrap();
+        assert!(rx_b.try_recv().is_ok());
+        assert!(rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn al_caerse_la_ultima_sesion_el_touchpad_da_no_session() {
+        let state = ChannelState::default();
+        let (tx, _rx) = mpsc::channel(4);
+        {
+            let mut tabla = state.sessions.lock().unwrap();
+            tabla.register(1, "esc-a".into(), tx);
+            tabla.remove(1);
+        }
+        assert_eq!(
+            send_input_batch(&state, vec![mov(1)]),
+            Err("no_session".to_string())
+        );
+    }
+
+    #[test]
+    fn al_caerse_la_actual_la_tabla_elige_la_mayor_de_las_vivas() {
+        // El orden de un `HashMap` cambia con cada instancia (semilla aleatoria): se
+        // repite con tablas nuevas para que un `keys().next()` no pase por suerte.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            for id in 1..=3 {
+                tabla.register(id, format!("esc-{id}"), mpsc::channel(1).0);
+            }
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
+            tabla.remove(3);
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(2));
+            tabla.remove(2);
+            assert_eq!(tabla.current().map(|(id, _)| id), Some(1));
+        }
+    }
+
+    #[test]
+    fn quitar_una_sesion_que_no_es_la_actual_no_cambia_la_actual() {
+        let mut tabla = SessionTable::default();
+        for id in 1..=3 {
+            tabla.register(id, format!("esc-{id}"), mpsc::channel(1).0);
+        }
+        tabla.remove(1);
+        assert_eq!(tabla.current().map(|(id, _)| id), Some(3));
+    }
+
+    #[test]
+    fn el_touchpad_elige_la_viva_de_mayor_id_salteando_las_cerradas() {
+        // Con ids 1..=4 y la 4 (la actual) y la 3 cerradas, el destino es la 2, la
+        // mayor entre las vivas. Se repite con tablas nuevas: un `keys().next()` en
+        // la selección, con la semilla aleatoria del `HashMap`, elegiría a veces la 1.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            let mut receptores = Vec::new();
+            for id in 1..=4u64 {
+                let (tx, rx) = mpsc::channel(1);
+                tabla.register(id, format!("esc-{id}"), tx);
+                receptores.push(rx);
+            }
+            receptores.truncate(2); // Se cierran los canales de las sesiones 3 y 4.
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(2));
+        }
+    }
+
+    #[test]
+    fn tras_el_reload_del_webview_el_touchpad_sigue_y_solo_la_ultima_baja_avisa_desconectado() {
+        // Dos sesiones del MISMO escritorio (reload): el touchpad rutea a la más
+        // reciente; al caerse ésta sigue por la sobreviviente sin avisar desconectado,
+        // y recién la baja de la última sí lo avisa.
+        for _ in 0..64 {
+            let mut tabla = SessionTable::default();
+            let (tx_a, _rx_a) = mpsc::channel(1);
+            let (tx_b, _rx_b) = mpsc::channel(1);
+            tabla.register(1, "esc-a".into(), tx_a);
+            tabla.register(2, "esc-a".into(), tx_b);
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(2));
+
+            assert!(!tabla.remove(2), "queda la sesión 1 del mismo escritorio");
+            assert_eq!(tabla.current_live().map(|(id, _)| id), Some(1));
+
+            assert!(tabla.remove(1), "cayó la última: se avisa desconectado");
+            assert!(tabla.current_live().is_none());
+        }
+    }
 }
 
 #[cfg(test)]

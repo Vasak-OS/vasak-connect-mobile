@@ -376,6 +376,7 @@ mod tests {
             kind: DeviceKind::Phone,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: fingerprint.to_string(),
+            capabilities: Default::default(),
         }
     }
 

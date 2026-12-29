@@ -35,6 +35,15 @@ inicio:
     portapapeles:
       label: Sync the clipboard
       descripcion: Copy on the phone and paste on the desktop, and back.
+navigation:
+  home: Home
+  touchpad: Touchpad
+touchpad:
+  surface: Touchpad surface
+  help: Slide one finger to move the pointer, tap to click, tap with two fingers to right-click and slide two fingers to scroll.
+  leftClick: Left click
+  rightClick: Right click
+  noConnection: Not connected to the desktop. Pair and connect a desktop from Home.
 segundaPantalla:
   titulo: Second screen
   descripcion: Use the phone as an extended display for the desktop.

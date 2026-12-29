@@ -1,0 +1,110 @@
+/**
+ * La vista del touchpad cuando deja de estar visible.
+ *
+ * `App.vue` mantiene las dos vistas montadas con `v-show`, así que `onUnmounted`
+ * no corre al cambiar de pestaña. La vista recibe `shown` y, cuando pasa a
+ * oculta, no debe dejar escapar movimiento del puntero:
+ * - un envío agendado justo antes de ocultarse no se manda cuando el flush llega
+ *   con la vista ya oculta;
+ * - un dedo que quedó apoyado se olvida, para no arrancar en modo scroll la
+ *   próxima vez que se abra el touchpad.
+ */
+
+import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+
+const invocaciones: Array<{ comando: string; args: Record<string, unknown> | undefined }> = [];
+
+const core = await import('@tauri-apps/api/core');
+mock.module('@tauri-apps/api/core', () => ({
+	...core,
+	invoke: async (comando: string, args?: Record<string, unknown>) => {
+		invocaciones.push({ comando, args });
+		return undefined;
+	},
+}));
+
+const { default: TouchpadView } = await import('../src/views/TouchpadView.vue');
+
+beforeEach(() => {
+	invocaciones.length = 0;
+});
+
+function montar(shown: boolean): VueWrapper {
+	return mount(TouchpadView, { props: { shown } });
+}
+
+const enviosDeEntrada = () => invocaciones.filter((i) => i.comando === 'send_input');
+
+describe('la vista del touchpad al ocultarse', () => {
+	test('con la vista visible, un clic manda la entrada al escritorio', async () => {
+		const wrapper = montar(true);
+		await wrapper.findAll('button')[0].trigger('click');
+		await flushPromises();
+		expect(enviosDeEntrada()).toHaveLength(1);
+		// Un solo envío con el par completo, para que el backend nunca parta press/release.
+		expect(enviosDeEntrada()[0].args?.events).toEqual([
+			{ event: 'pointer_button', button: 'left', pressed: true },
+			{ event: 'pointer_button', button: 'left', pressed: false },
+		]);
+		wrapper.unmount();
+	});
+
+	test('con la vista oculta, un flush que llega tarde no manda la entrada', async () => {
+		const wrapper = montar(false);
+		await wrapper.findAll('button')[0].trigger('click');
+		await flushPromises();
+		expect(enviosDeEntrada()).toHaveLength(0);
+		wrapper.unmount();
+	});
+
+	test('al ocultarse se olvida el dedo que quedó apoyado', async () => {
+		const wrapper = montar(true);
+		const superficie = wrapper.find('[role="application"]');
+		await superficie.trigger('pointerdown', { pointerId: 1 });
+		expect(superficie.classes()).toContain('bg-ui-surface');
+
+		await wrapper.setProps({ shown: false });
+		expect(superficie.classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+	test('soltar un dedo descartado al ocultar no apaga la superficie si otro sigue apoyado', async () => {
+		const wrapper = montar(true);
+		const superficie = wrapper.find('[role="application"]');
+		await superficie.trigger('pointerdown', { pointerId: 1 });
+		await wrapper.setProps({ shown: false });
+		await wrapper.setProps({ shown: true });
+		await superficie.trigger('pointerdown', { pointerId: 2 });
+		await superficie.trigger('pointerup', { pointerId: 1 });
+
+		// El dedo 2 sigue abajo: la superficie tiene que seguir activa.
+		expect(superficie.classes()).toContain('bg-ui-surface');
+		expect(superficie.classes()).not.toContain('bg-ui-surface/70');
+
+		await superficie.trigger('pointerup', { pointerId: 2 });
+		expect(superficie.classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+
+	test('ocultar cancela el gesto en curso: el dedo nuevo mueve el puntero y no hace scroll', async () => {
+		const wrapper = montar(true);
+		const superficie = wrapper.find('[role="application"]');
+		// Un dedo queda apoyado en medio de un gesto cuando se oculta la vista.
+		await superficie.trigger('pointerdown', { pointerId: 1, clientX: 10, clientY: 10 });
+		await wrapper.setProps({ shown: false });
+		await wrapper.setProps({ shown: true });
+		invocaciones.length = 0;
+
+		// Al reabrir, un dedo nuevo se apoya y se mueve: si el reconocedor no se
+		// reinició, todavía cuenta el dedo viejo y esto sería un scroll de dos dedos.
+		await superficie.trigger('pointerdown', { pointerId: 2, clientX: 100, clientY: 100 });
+		await superficie.trigger('pointermove', { pointerId: 2, clientX: 100, clientY: 200 });
+		await superficie.trigger('pointerup', { pointerId: 2 });
+		await flushPromises();
+
+		const eventos = enviosDeEntrada().flatMap((i) => i.args?.events as Array<{ event: string }>);
+		expect(eventos.map((e) => e.event)).toContain('pointer_motion');
+		expect(eventos.map((e) => e.event)).not.toContain('pointer_scroll');
+		wrapper.unmount();
+	});
+});

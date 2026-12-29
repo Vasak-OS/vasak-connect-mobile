@@ -4881,7 +4881,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-connect-mobile"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -4909,9 +4909,9 @@ dependencies = [
 
 [[package]]
 name = "vasak-connect-protocol"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b42aab8b7ba88afba0631ddc57740abd9749fea1025bf317aa626cc0a9bb478c"
+checksum = "e82681b6f0d95be8ebba5c5aacf0162603062d8fca72010d62067bfe69c7625f"
 dependencies = [
  "hex",
  "hkdf",

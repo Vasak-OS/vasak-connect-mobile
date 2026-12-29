@@ -44,6 +44,15 @@ inicio:
     portapapeles:
       label: Sincronizar el portapapeles
       descripcion: Copiá en el teléfono y pegá en el escritorio, y al revés.
+navigation:
+  home: Inicio
+  touchpad: Touchpad
+touchpad:
+  surface: Superficie del touchpad
+  help: Deslizá un dedo para mover el puntero, tocá para hacer clic, tocá con dos dedos para el clic derecho y deslizá con dos para desplazarte.
+  leftClick: Clic izquierdo
+  rightClick: Clic derecho
+  noConnection: No hay conexión con el escritorio. Vinculá y conectá un escritorio desde Inicio.
 segundaPantalla:
   titulo: Segunda pantalla
   descripcion: Usá el teléfono como pantalla extendida del escritorio.
