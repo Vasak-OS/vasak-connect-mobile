@@ -109,6 +109,30 @@ describe('la vista del touchpad al ocultarse', () => {
 		wrapper.unmount();
 	});
 
+	test('un pointercancel de un dedo no apaga la superficie ni corta el movimiento del otro', async () => {
+		const wrapper = await mountView(true);
+		const surface = wrapper.find('[role="application"]');
+		await surface.trigger('pointerdown', { pointerId: 1, clientX: 10, clientY: 10 });
+		await surface.trigger('pointerdown', { pointerId: 2, clientX: 100, clientY: 100 });
+		await surface.trigger('pointercancel', { pointerId: 1 });
+
+		// El dedo 2 sigue apoyado: la superficie tiene que seguir activa.
+		expect(surface.classes()).toContain('bg-ui-surface');
+		expect(surface.classes()).not.toContain('bg-ui-surface/70');
+
+		invocations.length = 0;
+		await surface.trigger('pointermove', { pointerId: 2, clientX: 100, clientY: 200 });
+		await surface.trigger('pointerup', { pointerId: 2 });
+		await flushPromises();
+
+		const sentEvents = inputSends().flatMap((i) => i.args?.events as Array<{ event: string }>);
+		expect(sentEvents.map((e) => e.event)).toContain('pointer_motion');
+
+		// Con el último dedo levantado la superficie vuelve a su estado en reposo.
+		expect(surface.classes()).toContain('bg-ui-surface/70');
+		wrapper.unmount();
+	});
+
 	test('ocultar cancela el gesto en curso: el dedo nuevo mueve el puntero y no hace scroll', async () => {
 		const wrapper = await mountView(true);
 		const surface = wrapper.find('[role="application"]');

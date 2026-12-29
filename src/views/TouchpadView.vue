@@ -138,9 +138,12 @@ function onUp(e: PointerEvent): void {
 	gestures.up(e.pointerId);
 	activePointers.value.delete(e.pointerId);
 }
-function onCancel(): void {
-	gestures.cancel();
-	activePointers.value.clear();
+function onCancel(e: PointerEvent): void {
+	// `pointercancel` se despacha por dedo: se descarta sólo ese contacto, no todos.
+	// Un dedo cancelado mientras otro sigue apoyado no apaga la superficie ni corta
+	// el movimiento del que queda.
+	gestures.cancelPointer(e.pointerId);
+	activePointers.value.delete(e.pointerId);
 }
 
 /** Los botones físicos del touchpad: clic izquierdo y derecho por separado. */
