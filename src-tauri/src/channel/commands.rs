@@ -1221,9 +1221,13 @@ impl ScreencastSink for SessionScreencast {
         // sesión (`abort_owned`): un `Stop` de un escritorio nunca alcanza el lector de
         // otra sesión que comparta el id de flujo —colisión de id o un segundo
         // escritorio adivinando el id del primero— (#18). El escritorio manda su id de
-        // flujo, así que el abort lo encuentra directo dentro de su sesión.
-        let _ = self.manager.abort_owned(self.session, id);
-        emit_state(&self.app, id, None, false, None);
+        // flujo, así que el abort lo encuentra directo dentro de su sesión. Sólo se
+        // avisa «inactivo» si ESTA sesión era dueña del flujo: un `Stop` para un id que
+        // sólo tiene OTRA sesión devuelve `None` y no debe ocultarle el display al dueño
+        // real —su lector sigue vivo— (#18).
+        if self.manager.abort_owned(self.session, id).is_some() {
+            emit_state(&self.app, id, None, false, None);
+        }
     }
 }
 
@@ -1373,19 +1377,18 @@ async fn second_screen_stop(
         .as_ref()
         .map(|(_, s)| s.clone())
         .unwrap_or_else(|| id.clone());
-    // El corte se rutea al escritorio DUEÑO del flujo (o del pedido armado), no a la
-    // sesión «actual»: con dos escritorios pareados la actual puede no ser la que lo
-    // transmite, y mandarle el `Stop` a ella dejaría al dueño transmitiendo y, si hay
-    // colisión de id, cortaría el flujo equivocado (#18). Si el dueño ya no está vivo,
-    // el flujo quedó cortado localmente igual; se cae a la actual sólo como mejor
-    // esfuerzo de cortesía.
+    // El corte se rutea SÓLO al escritorio DUEÑO del flujo (o del pedido armado), nunca
+    // a la sesión «actual»: con dos escritorios pareados la actual puede no ser la que lo
+    // transmite, y mandarle el `Stop` a ella dejaría al dueño transmitiendo y, con
+    // colisión de id, cortaría el flujo equivocado o avisaría a un tercero (#18). Si el
+    // dueño ya no está vivo (se cayó entre el abort y tomar el lock), o no se encontró
+    // lector ni pedido que diera un dueño, el flujo ya quedó cortado localmente: se omite
+    // el `Stop` de red en vez de mandárselo a una sesión ajena.
     let owner = aborted.as_ref().map(|(s, _)| *s).or(armed_session);
     emit_state(&app, &stop_id, None, false, None);
     let out = {
         let table = state.sessions.lock().map_err(|_| "estado envenenado")?;
-        owner
-            .and_then(|s| table.sender_for(s))
-            .or_else(|| table.current().map(|(_, out)| out))
+        owner.and_then(|s| table.sender_for(s))
     };
     if let Some(out) = out {
         // Si la sesión ya se cayó, el flujo igual quedó cortado localmente.
