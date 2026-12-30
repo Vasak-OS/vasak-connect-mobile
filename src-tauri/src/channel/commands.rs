@@ -1933,6 +1933,53 @@ mod tests {
         assert_eq!(manager.peek_armed(1), None);
     }
 
+    #[test]
+    fn la_oferta_se_casa_con_su_propio_pedido_aunque_haya_dos_armados_en_la_sesion() {
+        let manager = ScreencastManager::default();
+        manager.arm("A".into(), 1);
+        manager.arm("B".into(), 1);
+
+        assert_eq!(manager.peek_matching(1, Some("B")), Some("B".to_string()));
+        assert_eq!(manager.peek_matching(1, Some("A")), Some("A".to_string()));
+    }
+
+    #[test]
+    fn la_oferta_no_se_casa_con_un_pedido_armado_a_otra_sesion() {
+        let manager = ScreencastManager::default();
+        manager.arm("A".into(), 1);
+
+        assert_eq!(manager.peek_matching(2, Some("A")), None);
+    }
+
+    #[test]
+    fn la_oferta_de_un_pedido_ya_cancelado_no_se_casa_con_otro_armado_de_la_sesion() {
+        let manager = ScreencastManager::default();
+        manager.arm("A".into(), 1);
+        manager.arm("B".into(), 1);
+        manager.disarm("A");
+
+        assert_eq!(manager.peek_matching(1, Some("A")), None);
+    }
+
+    #[test]
+    fn la_oferta_sin_request_id_de_un_escritorio_viejo_cae_al_apareo_por_sesion() {
+        let manager = ScreencastManager::default();
+        manager.arm("A".into(), 1);
+
+        assert_eq!(manager.peek_matching(1, None), Some("A".to_string()));
+        assert_eq!(manager.peek_matching(2, None), None);
+    }
+
+    #[test]
+    fn resolver_la_oferta_no_consume_el_pedido_armado() {
+        let manager = ScreencastManager::default();
+        manager.arm("A".into(), 1);
+
+        assert_eq!(manager.peek_matching(1, Some("A")), Some("A".to_string()));
+        assert_eq!(manager.peek_matching(1, Some("A")), Some("A".to_string()));
+        assert_eq!(manager.peek_matching(1, None), Some("A".to_string()));
+    }
+
     #[tokio::test]
     async fn los_lectores_de_una_sesion_abortada_quedan_cancelados_y_los_de_otra_no() {
         let manager = ScreencastManager::default();

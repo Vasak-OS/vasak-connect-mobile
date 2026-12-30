@@ -857,6 +857,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn un_ofrecimiento_sin_request_id_de_un_escritorio_viejo_abre_el_flujo_sin_id() {
+        let sink = RecordingSink::default();
+        run_with_sink(
+            &sink,
+            vec![Message::ScreencastOffer {
+                id: "pantalla-2".to_string(),
+                payload_port: 40124,
+                codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+                request_id: None,
+            }],
+        )
+        .await;
+        let started = sink.started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].request_id, None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn un_corte_de_segunda_pantalla_cierra_el_flujo_con_su_id() {
         let sink = RecordingSink::default();
         run_with_sink(
