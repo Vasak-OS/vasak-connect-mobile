@@ -236,8 +236,18 @@ pub async fn run_loop(
                     // `ScreencastRequest` que mandó un comando), o lo corta. Sólo se
                     // rutea al sumidero, que es quien abre el side-stream y pinta;
                     // acá siempre es un par pareado (el handshake ya fijó la huella).
-                    Some(Ok(Message::ScreencastOffer { id, payload_port, codec })) => {
-                        screencast.start(ScreencastStream { id, payload_port, codec });
+                    Some(Ok(Message::ScreencastOffer {
+                        id,
+                        payload_port,
+                        codec,
+                        request_id,
+                    })) => {
+                        screencast.start(ScreencastStream {
+                            id,
+                            payload_port,
+                            codec,
+                            request_id,
+                        });
                     }
                     Some(Ok(Message::ScreencastStop { id })) => {
                         screencast.stop(&id);
@@ -830,6 +840,7 @@ mod tests {
                 id: "pantalla-1".to_string(),
                 payload_port: 40123,
                 codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+                request_id: Some("req-1".to_string()),
             }],
         )
         .await;
@@ -839,6 +850,7 @@ mod tests {
                 id: "pantalla-1".to_string(),
                 payload_port: 40123,
                 codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+                request_id: Some("req-1".to_string()),
             }]
         );
         assert_eq!(*sink.calls.lock().unwrap(), vec!["start:pantalla-1"]);
@@ -869,6 +881,7 @@ mod tests {
                     id: "a".to_string(),
                     payload_port: 1,
                     codec: vasak_connect_protocol::wire::ScreencastCodec::Mjpeg,
+                    request_id: None,
                 },
                 Message::ScreencastStop {
                     id: "a".to_string(),

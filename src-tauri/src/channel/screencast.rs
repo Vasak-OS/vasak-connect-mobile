@@ -168,6 +168,11 @@ pub struct ScreencastStream {
     /// Puerto TCP del side-stream, en la misma dirección que la sesión de control.
     pub payload_port: u16,
     pub codec: ScreencastCodec,
+    /// El `request_id` que el escritorio eco de nuestro `ScreencastRequest`, cuando lo
+    /// trae: identifica a CUÁL de los pedidos armados de la sesión responde esta oferta.
+    /// `None` contra un escritorio viejo (anterior al eco) o una oferta sin pedido del
+    /// teléfono; en ese caso el sumidero cae al apareo por sesión, sin correlación.
+    pub request_id: Option<String>,
 }
 
 /// Qué hace el bucle de sincronización con los mensajes de segunda pantalla que
@@ -523,6 +528,7 @@ mod tests {
             id: "x".to_string(),
             payload_port: 1,
             codec: ScreencastCodec::Mjpeg,
+            request_id: None,
         });
         sink.stop("x");
     }

@@ -1103,6 +1103,28 @@ impl ScreencastManager {
             .map(|(k, _)| k.clone())
     }
 
+    /// Resuelve a QUÉ pedido armado de `session` responde una oferta, SIN consumirlo
+    /// (lo consume [`Self::register_armed`] al anotar el lector, bajo el mismo lock).
+    ///
+    /// - `offered = Some(rid)`: el escritorio eco el `request_id` de nuestro pedido.
+    ///   Devuelve `Some(rid)` sólo si ese pedido sigue armado PARA ESTA sesión; `None`
+    ///   si ya no está (se canceló) o quedó armado a otra sesión. Así, con dos pedidos
+    ///   armados de la misma sesión, cada oferta se casa con el SUYO —y no con un
+    ///   armado cualquiera del mapa, como hacía [`Self::peek_armed`]—.
+    /// - `offered = None`: un escritorio viejo (anterior al eco) no identifica el
+    ///   pedido; se cae al apareo por sesión ([`Self::peek_armed`]), el comportamiento
+    ///   de antes. Con un solo pedido armado por sesión —el caso normal— coincide con
+    ///   el calce exacto, así que el escritorio viejo sigue andando.
+    fn peek_matching(&self, session: SessionId, offered: Option<&str>) -> Option<String> {
+        match offered {
+            Some(rid) => {
+                let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (st.armed.get(rid) == Some(&session)).then(|| rid.to_string())
+            }
+            None => self.peek_armed(session),
+        }
+    }
+
     /// Limpia los recursos de una sesión que se cayó: aborta sus lectores que sigan
     /// vivos y descarta sus pedidos armados. Devuelve los ids para que el llamador
     /// emita «inactivo» de cada uno. Los lectores que ya habían terminado solos no se
@@ -1158,8 +1180,14 @@ impl ScreencastSink for SessionScreencast {
         // —el pedido se canceló tras un timeout— y se descarta sin abrir el flujo: se
         // le pide al escritorio que corte, en vez de pintar algo que la persona ya no
         // espera. El `request_id` recuperado se arrastra a los eventos para que el
-        // front confirme que el flujo es el de SU pedido.
-        let request_id = match self.manager.peek_armed(self.session) {
+        // front confirme que el flujo es el de SU pedido. Si la oferta trae el
+        // `request_id` que el escritorio eco de nuestro pedido, se casa con ESE pedido
+        // armado (no con uno cualquiera de la sesión): con dos pedidos armados a la vez,
+        // cada oferta abre el flujo de su propio pedido.
+        let request_id = match self
+            .manager
+            .peek_matching(self.session, stream.request_id.as_deref())
+        {
             Some(request_id) => request_id,
             None => {
                 reject_unwanted_offer(&self.out, stream.id);
@@ -1336,6 +1364,7 @@ async fn second_screen_start(
     state.screencast.arm(request_id.clone(), session_id);
     if out
         .send(Message::ScreencastRequest(ScreencastRequest {
+            request_id: request_id.clone(),
             width,
             height,
             refresh_mhz,
